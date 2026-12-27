@@ -97,7 +97,13 @@ import {
   type RenderBand,
   type StacRenderSpec,
 } from "./stac-render";
-import { planPointClouds, pointCloudOf, pointCloudsOf } from "./stac-pointclouds";
+import { isCopcAsset, planPointClouds, pointCloudOf, pointCloudsOf } from "./stac-pointclouds";
+import { type ClipArea, clipAreaOf } from "./copc-clip";
+import { CopcSubsetError } from "./copc-subset";
+import { runCopcSubset } from "./copc-subset-client";
+import { ASPRS_CLASSES } from "./point-cloud-annotation/classes";
+import { filteredFileName, isFiltering, keepsNothing } from "./point-filter";
+import { buildPointFilterControls, type PointFilterLabels } from "./stac-point-filter-controls";
 import { buildVpc, hasCredential } from "./vpc-file";
 import { mapWithLimit, TILE_SIGNING_CONCURRENCY } from "./lidar-tiles";
 import { RASTER_MOSAIC_METADATA_KEY, rasterMosaicFile } from "./raster-mosaic-manifest";
@@ -233,7 +239,7 @@ const COLORMAPS = [
  * values via {@link setStacLabels} (the pattern used by `maplibre-graticule`
  * and `maplibre-timelapse`). Defaults are English.
  */
-export interface StacLabels {
+export interface StacLabels extends PointFilterLabels {
   title: string;
   /** Title getter pushed by the host so the panel header re-localizes live. */
   getTitle?: () => string;
@@ -327,6 +333,14 @@ export interface StacLabels {
   downloadDone: (count: number, folder: string) => string;
   downloadCancelled: (count: number) => string;
   cancelDownload: string;
+  pointFilterNothing: string;
+  pointFilterKept: (count: number) => string;
+  pointFilterEmpty: (count: number, names: string) => string;
+  pointFilterInvalidReturns: (count: number) => string;
+  pointFilterIsolated: (count: number) => string;
+  pointFilterNotCopc: string;
+  pointFilterNoCrs: string;
+  pointFilterTooLarge: string;
   sortLabel: string;
   pageSizeLabel: string;
   sortDefault: string;
@@ -519,6 +533,57 @@ let labels: StacLabels = {
   downloadCancelled: (count) =>
     `Download cancelled. ${count} ${count === 1 ? "file was" : "files were"} saved.`,
   cancelDownload: "Cancel download",
+  pointFilter: "Point filter",
+  pointFilterActive: "Point filter (on)",
+  pointFilterHint:
+    "Choose which points of COPC point clouds to download. Filtered clouds are saved as LAZ",
+  pointFilterClasses: "Classes to keep",
+  pointFilterReturns: "Returns to keep",
+  pointFilterByReturn: "Returns",
+  pointFilterByCount: "Number of returns",
+  pointFilterCounts: "Number of returns to keep",
+  pointFilterOptionalHint: "Turn on to also choose by this. Off, it leaves nothing out",
+  pointFilterAll: "All",
+  pointFilterNone: "None",
+  // The annotator's list holds the first 19.
+  pointFilterClassNames: [
+    ...ASPRS_CLASSES.map(({ name }) => name),
+    "Overhead structure",
+    "Ignored ground",
+    "Snow",
+    "Temporal exclusion",
+    "Other",
+  ],
+  pointFilterReturnNames: {
+    single: "Single (only return)",
+    first: "First of many",
+    intermediate: "Intermediate",
+    last: "Last of many",
+  },
+  pointFilterExclude: "Leave out",
+  pointFilterExcludeNames: { overlap: "Overlap", noise: "Noise", isolated: "Isolated points" },
+  pointFilterExcludeHints: {
+    overlap: "Points flagged as overlap, where flight lines cover the same ground twice",
+    noise: "Points classed as low noise (7) or high noise (18)",
+    isolated: "Stray points: 5 or fewer within the 12 m cube around them, themselves included",
+  },
+  pointFilterClip: "Clip to the search area",
+  pointFilterClipHint:
+    "Keep only points inside the area of the last search. Only the parts of each file that overlap it are fetched",
+  pointFilterClipUnavailable:
+    "The last search had no area to clip to. Search within the map extent, a box or a polygon",
+  pointFilterNothing:
+    "The point filter keeps nothing. Tick at least one class, and returns that can occur together.",
+  pointFilterKept: (count) => `${count.toLocaleString("en-US")} points kept.`,
+  pointFilterEmpty: (count, names) =>
+    `${count} ${count === 1 ? "file" : "files"} had no points to keep and ${count === 1 ? "was" : "were"} not saved: ${names}.`,
+  pointFilterInvalidReturns: (count) =>
+    `${count.toLocaleString("en-US")} points without a valid return number were left out.`,
+  pointFilterIsolated: (count) => `${count.toLocaleString("en-US")} isolated points were left out.`,
+  pointFilterNotCopc: "not a COPC file, so it cannot be filtered",
+  pointFilterNoCrs:
+    "its coordinate system could not be read, which clipping and finding isolated points need",
+  pointFilterTooLarge: "too many points to filter at once; clip to a smaller area or keep less",
   sortLabel: "Sort by date",
   pageSizeLabel: "Results per page",
   sortDefault: "Server default",
@@ -686,6 +751,17 @@ function field(label: string, type = "text"): { wrap: HTMLElement; input: HTMLIn
   input.style.cssText = style.input;
   wrap.append(caption, input);
   return { wrap, input };
+}
+
+/** What to say about a file the point filter could not be applied to. */
+function subsetProblem(error: unknown): unknown {
+  if (!(error instanceof CopcSubsetError)) return error;
+  const message = {
+    "not-copc": labels.pointFilterNotCopc,
+    "no-crs": labels.pointFilterNoCrs,
+    "too-large": labels.pointFilterTooLarge,
+  }[error.problem];
+  return new Error(message, { cause: error });
 }
 
 /** How many results a search asks for at once, and the most it may. */
@@ -2193,6 +2269,8 @@ function buildPanel(container: HTMLElement): () => void {
   /** Set while a bulk add or download runs. */
   let bulkBusy = false;
   let downloadAbort: AbortController | null = null;
+  /** The area the results were searched in, which a download can be clipped to. */
+  let resultsArea: ClipArea | undefined;
 
   const setStatus = (message: string, error = false): void => {
     status.textContent = message;
@@ -2277,6 +2355,8 @@ function buildPanel(container: HTMLElement): () => void {
   const bulkDownloadButton = el("button", labels.downloadToFolder);
   bulkDownloadButton.type = "button";
   bulkDownloadButton.style.cssText = style.button;
+  // Below the bar, not in it: open, it is taller than the pane the bar stays pinned to.
+  const pointFilter = buildPointFilterControls(labels, style);
   downloadRow.append(bulkDownloadSelect, parallelWrap, bulkDownloadButton);
   const progressRow = el("div");
   progressRow.style.cssText = `${style.row}align-items:center;display:none;`;
@@ -2325,6 +2405,19 @@ function buildPanel(container: HTMLElement): () => void {
     if (counts.has(previous)) select.value = previous;
   };
 
+  /** Whether a ticked result's chosen asset is a COPC file, the only kind the filter applies to. */
+  const canFilterPoints = (): boolean =>
+    checkedItems().some((item) => {
+      const asset = item.assets?.[bulkDownloadSelect.value];
+      return Boolean(asset) && isDownloadableHref(asset?.href) && isCopcAsset(asset as StacAsset);
+    });
+
+  /** Offers the point filter only where it does something. */
+  const updatePointFilter = (): void => {
+    pointFilter.element.style.display = canFilterPoints() ? "" : "none";
+    pointFilter.setClipAvailable(Boolean(resultsArea));
+  };
+
   /** Brings the selection bar into step with what is ticked. */
   const updateSelectionBar = (): void => {
     const items = checkedItems();
@@ -2345,6 +2438,7 @@ function buildPanel(container: HTMLElement): () => void {
     bulkDownloadButton.title = supported ? "" : labels.downloadUnsupported;
     setDisabled(bulkDownloadButton, bulkBusy || !supported || !bulkDownloadSelect.value);
     bulkAddSelect.disabled = bulkBusy;
+    updatePointFilter();
     updateMosaicMenu();
   };
 
@@ -2405,9 +2499,10 @@ function buildPanel(container: HTMLElement): () => void {
     setStatus(notes.filter(Boolean).join(" "), failed.length > 0);
   });
 
-  bulkDownloadSelect.addEventListener("change", () =>
-    setDisabled(bulkDownloadButton, bulkBusy || !canDownloadToFolder(appRef)),
-  );
+  bulkDownloadSelect.addEventListener("change", () => {
+    setDisabled(bulkDownloadButton, bulkBusy || !canDownloadToFolder(appRef));
+    updatePointFilter();
+  });
   bulkDownloadButton.addEventListener("click", async () => {
     const key = bulkDownloadSelect.value;
     const using = connection;
@@ -2422,6 +2517,18 @@ function buildPanel(container: HTMLElement): () => void {
       setStatus(labels.bulkSkipped(missing.length), true);
       return;
     }
+    // Read now for the same reason. A filter set earlier does not touch assets it is not shown for.
+    const filter = canFilterPoints() ? pointFilter.filter() : {};
+    const clip = canFilterPoints() && pointFilter.clip() ? resultsArea : undefined;
+    const subsetting = isFiltering(filter) || Boolean(clip);
+    if (keepsNothing(filter)) {
+      setStatus(labels.pointFilterNothing, true);
+      return;
+    }
+    let kept = 0;
+    let invalidReturns = 0;
+    let isolated = 0;
+    const empty: string[] = [];
     bulkBusy = true;
     updateSelectionBar();
     const abort = new AbortController();
@@ -2438,10 +2545,27 @@ function buildPanel(container: HTMLElement): () => void {
         async (job, onProgress, signal) => {
           // Signed as each file starts, so a token cannot expire while the file waits its turn.
           const url = await readableHref(using, job.item, job.href, signal);
-          await folder.save(url, job.fileName, onProgress, signal);
+          if (!subsetting) {
+            await folder.save(url, job.fileName, onProgress, signal);
+            return;
+          }
+          const subset = await runCopcSubset({ url, filter, clip }, { onProgress, signal }).catch(
+            (error: unknown) => {
+              throw subsetProblem(error);
+            },
+          );
+          invalidReturns += subset.invalidReturns;
+          isolated += subset.isolated;
+          if (!subset.data) {
+            empty.push(job.fileName);
+            return;
+          }
+          await folder.write(filteredFileName(job.fileName, isFiltering(filter)), subset.data);
+          kept += subset.kept;
         },
         {
-          parallel: clampParallelDownloads(Number(parallelInput.value)),
+          // A filtered cloud is held in memory until it is saved, so those go one at a time.
+          parallel: subsetting ? 1 : clampParallelDownloads(Number(parallelInput.value)),
           signal: abort.signal,
           onProgress: ({ done, total, percent }) => {
             progressText.textContent = labels.downloadProgress(done, total, percent);
@@ -2449,10 +2573,15 @@ function buildPanel(container: HTMLElement): () => void {
         },
       );
       if (disposed) return;
+      const saved = outcome.completed.length - empty.length;
       const notes = [
         outcome.cancelled
-          ? labels.downloadCancelled(outcome.completed.length)
-          : labels.downloadDone(outcome.completed.length, folder.label),
+          ? labels.downloadCancelled(saved)
+          : labels.downloadDone(saved, folder.label),
+        kept ? labels.pointFilterKept(kept) : "",
+        empty.length ? labels.pointFilterEmpty(empty.length, nameList(empty)) : "",
+        invalidReturns ? labels.pointFilterInvalidReturns(invalidReturns) : "",
+        isolated ? labels.pointFilterIsolated(isolated) : "",
         missing.length ? labels.bulkSkipped(missing.length) : "",
         outcome.failed.length
           ? labels.bulkFailed(
@@ -2480,10 +2609,11 @@ function buildPanel(container: HTMLElement): () => void {
     nextPage = undefined;
     searchCursor = undefined;
     results.innerHTML = "";
-    results.append(selectionBar);
+    results.append(selectionBar, pointFilter.element);
     cardsByItemId.clear();
     checkboxes.clear();
     checked.clear();
+    resultsArea = undefined;
     updateSelectionBar();
     selectItem(null, false);
     removeFootprints();
@@ -2583,7 +2713,7 @@ function buildPanel(container: HTMLElement): () => void {
 
   const renderItems = (): void => {
     results.innerHTML = "";
-    results.append(selectionBar);
+    results.append(selectionBar, pointFilter.element);
     cardsByItemId.clear();
     checkboxes.clear();
     updateSelectionBar();
@@ -2939,7 +3069,10 @@ function buildPanel(container: HTMLElement): () => void {
       if (search !== searchGeneration) return;
       // Checked here as well as asked of the server: some accept a cloud filter and ignore it.
       const arrived = withinCloudCover(response.items, maxCloudCover);
-      if (!append) pageCriteria = criteria;
+      if (!append) {
+        pageCriteria = criteria;
+        resultsArea = clipAreaOf(options.bbox, options.intersects);
+      }
       fetchedItems = append ? [...fetchedItems, ...arrived] : arrived;
       // Sorted across every page loaded, so Load more slots new items in rather than appending, and
       // a server that ignored the sort still gives the order asked for.

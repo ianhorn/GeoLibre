@@ -104,8 +104,20 @@ export function createRemoteDownload(
   };
 }
 
-/** Maximum payload size supported by writeFileToFolder (50 MiB). */
-export const MAX_WRITE_FILE_BYTES = 50 * 1024 * 1024;
+/**
+ * Maximum payload size supported by writeFileToFolder (384 MiB). The whole file is in memory, once
+ * here and once in the native process; a filtered LiDAR tile can reach a few hundred MB.
+ */
+export const MAX_WRITE_FILE_BYTES = 384 * 1024 * 1024;
+
+/** Refuses a payload over the limit, before anything copies it. */
+function checkWriteSize(size: number): void {
+  if (size > MAX_WRITE_FILE_BYTES) {
+    throw new RangeError(
+      `writeFileToFolder data exceeds the 384 MiB limit (received ${size} bytes).`,
+    );
+  }
+}
 
 /**
  * Normalize arbitrary file data (string, Blob, ArrayBuffer, ArrayBufferView) into
@@ -117,28 +129,23 @@ export async function normalizeBinaryData(
 ): Promise<Uint8Array> {
   let bytes: Uint8Array;
   if (typeof data === "string") {
+    checkWriteSize(data.length); // UTF-8 is never shorter, so the text need not be encoded first
     bytes = new TextEncoder().encode(data);
   } else if (data instanceof Blob) {
-    if (data.size > MAX_WRITE_FILE_BYTES) {
-      throw new RangeError(
-        `writeFileToFolder data exceeds the 50 MiB limit (received ${data.size} bytes).`,
-      );
-    }
+    checkWriteSize(data.size);
     bytes = new Uint8Array(await data.arrayBuffer());
   } else if (data instanceof ArrayBuffer) {
+    checkWriteSize(data.byteLength);
     bytes = new Uint8Array(data.slice(0)); // a copy: the caller may reuse its buffer
   } else if (ArrayBuffer.isView(data)) {
+    checkWriteSize(data.byteLength);
     bytes = new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
   } else {
     throw new TypeError(
       "Unsupported data type for writeFileToFolder; expected string, Blob, ArrayBuffer, or ArrayBufferView.",
     );
   }
-  if (bytes.byteLength > MAX_WRITE_FILE_BYTES) {
-    throw new RangeError(
-      `writeFileToFolder data exceeds the 50 MiB limit (received ${bytes.byteLength} bytes).`,
-    );
-  }
+  checkWriteSize(bytes.byteLength);
   return bytes;
 }
 
@@ -154,7 +161,7 @@ export function createWriteFileToFolder(
   folderId: string,
   fileName: string,
   data: string | Uint8Array | ArrayBuffer | Blob,
-  options?: { subfolder?: string },
+  options?: { subfolder?: string; keepExisting?: boolean },
 ) => Promise<GeoLibreWriteFileResult> {
   return async (folderId, fileName, data, options) => {
     if (!folderId || typeof folderId !== "string") {
@@ -175,6 +182,7 @@ export function createWriteFileToFolder(
         ...(typeof options?.subfolder === "string"
           ? { "x-subfolder": encodeURIComponent(options.subfolder) }
           : {}),
+        ...(options?.keepExisting ? { "x-keep-existing": "1" } : {}),
       },
     });
   };

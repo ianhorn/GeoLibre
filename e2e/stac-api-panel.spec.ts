@@ -1054,6 +1054,115 @@ test("ticked results download into a chosen folder under distinct names", async 
   expect(files["scene-b_shape.geojson"]).toContain("scene-b/shape.geojson");
 });
 
+test("a point filter downloads only the wanted points of a COPC file", async ({ page }) => {
+  // One class 2 point in the search box, one outside it, and one of another class.
+  const file = await readFile("e2e/fixtures/three-points.copc.laz");
+  const ranges: string[] = [];
+  await page.route("https://data.test/**", (route) => {
+    const range = route.request().headers().range ?? "";
+    ranges.push(range);
+    const [, from, to] = /bytes=(\d+)-(\d+)/.exec(range) ?? [];
+    if (!from) return route.fulfill({ status: 400, body: "whole file asked for" });
+    const end = Math.min(Number(to), file.length - 1);
+    return route.fulfill({
+      status: 206,
+      headers: {
+        "access-control-allow-origin": "*",
+        "content-range": `bytes ${from}-${end}/${file.length}`,
+      },
+      body: file.subarray(Number(from), end + 1),
+    });
+  });
+  await page.addInitScript(() => {
+    const files: Record<string, number[]> = {};
+    Object.assign(window, {
+      __downloaded: files,
+      showDirectoryPicker: async () => ({
+        name: "picked-folder",
+        async getFileHandle(name: string, options?: { create?: boolean }) {
+          if (!(name in files)) {
+            if (!options?.create) throw new DOMException("missing", "NotFoundError");
+            files[name] = [];
+          }
+          return {
+            createWritable: async () => ({
+              async write(data: Uint8Array) {
+                files[name].push(...data);
+              },
+              async close() {},
+              async abort() {},
+            }),
+          };
+        },
+        async removeEntry(name: string) {
+          delete files[name];
+        },
+      }),
+    });
+  });
+  await serveApi(page, [], {
+    cloud: { href: "https://data.test/tile.copc.laz", type: "application/vnd.laszip+copc" },
+    notes: { href: "https://data.test/notes.txt", type: "text/plain" },
+  });
+  await waitForMap(page);
+  await connect(page, API);
+  await page.getByLabel("Limit search to the current map extent").uncheck();
+  await page.getByLabel("Bounding box (west, south, east, north)").fill("4.5,50.5,5.5,51.5");
+  await page.getByRole("button", { name: "Search items" }).click();
+  await page.getByRole("checkbox", { name: "Select sentinel-2-1" }).check();
+
+  // Offered for the COPC asset alone.
+  const asset = page.getByRole("combobox", { name: "Asset to download" });
+  const filter = page.getByText("Point filter", { exact: true });
+  await asset.selectOption("notes");
+  await expect(filter).toBeHidden();
+  await asset.selectOption("cloud");
+  await expect(page.getByRole("checkbox", { name: "2 Ground" })).toBeVisible();
+
+  const download = page.getByRole("button", { name: "Download to folder…" });
+  await page.getByRole("button", { name: "Classes to keep: None" }).click();
+  await download.click();
+  await expect(page.getByText("The point filter keeps nothing.")).toBeVisible();
+  expect(ranges).toEqual([]);
+
+  await page.getByRole("checkbox", { name: "2 Ground" }).check();
+
+  // Returns and their number are optional: a list shows, and counts, only while its button is on.
+  const byReturn = page.getByRole("button", { name: "Returns", exact: true });
+  const byCount = page.getByRole("button", { name: "Number of returns", exact: true });
+  const single = page.getByRole("checkbox", { name: "Single (only return)" });
+  await expect(single).toBeHidden();
+  await byReturn.click();
+  await expect(byReturn).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Returns to keep: None", exact: true }).click();
+  await page.getByRole("checkbox", { name: "Last of many" }).check();
+  await byCount.click();
+  await page.getByRole("checkbox", { name: "1", exact: true }).uncheck();
+  // The points are single returns, so turning both off again is what keeps one below.
+  await byReturn.click();
+  await byCount.click();
+  await expect(single).toBeHidden();
+  await expect(page.getByText("The point filter keeps nothing.")).toBeVisible();
+  await page.getByRole("checkbox", { name: "Overlap", exact: true }).check();
+  await page.getByRole("checkbox", { name: "Noise", exact: true }).check();
+
+  await page.getByRole("checkbox", { name: "Clip to the search area" }).check();
+  await expect(page.getByText("Point filter (on)")).toBeVisible();
+  await download.click();
+  await expect(page.getByText("1 point kept.")).toBeVisible();
+
+  const files = await page.evaluate(
+    () => (window as unknown as { __downloaded: Record<string, number[]> }).__downloaded,
+  );
+  expect(Object.keys(files)).toEqual(["tile.filtered.laz"]);
+  const saved = Buffer.from(files["tile.filtered.laz"]);
+  expect(saved.subarray(0, 4).toString()).toBe("LASF");
+  expect(saved.readBigUInt64LE(247)).toBe(1n);
+  // The one point's coordinates, which the header repeats as its bounds.
+  expect(saved.readDoubleLE(179)).toBeCloseTo(5, 5);
+  expect(saved.readDoubleLE(195)).toBeCloseTo(51, 5);
+});
+
 test("a search with no results shows no selection bar", async ({ page }) => {
   await serveApi(page, []);
   await page.route("https://api.stac.test/v1/search**", (route) =>

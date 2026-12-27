@@ -31,6 +31,11 @@ function streamingRank(asset: StacAsset): number {
   return 2;
 }
 
+/** Whether an asset says it is a COPC file, which can be read in part. */
+export function isCopcAsset(asset: StacAsset): boolean {
+  return streamingRank(asset) === 0;
+}
+
 /**
  * The point cloud asset of an item, preferring COPC over EPT over plain LAS/LAZ.
  *

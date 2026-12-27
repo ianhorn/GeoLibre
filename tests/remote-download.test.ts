@@ -147,20 +147,20 @@ describe("native write file to folder glue", () => {
     const oversizedString = "a".repeat(MAX_WRITE_FILE_BYTES + 1);
     await assert.rejects(
       normalizeBinaryData(oversizedString),
-      /writeFileToFolder data exceeds the 50 MiB limit/,
+      /writeFileToFolder data exceeds the 384 MiB limit/,
     );
 
     const fakeBlob = { size: MAX_WRITE_FILE_BYTES + 1 } as Blob;
     Object.setPrototypeOf(fakeBlob, Blob.prototype);
     await assert.rejects(
       normalizeBinaryData(fakeBlob),
-      /writeFileToFolder data exceeds the 50 MiB limit/,
+      /writeFileToFolder data exceeds the 384 MiB limit/,
     );
 
     const fakeBuffer = new ArrayBuffer(MAX_WRITE_FILE_BYTES + 1);
     await assert.rejects(
       normalizeBinaryData(fakeBuffer),
-      /writeFileToFolder data exceeds the 50 MiB limit/,
+      /writeFileToFolder data exceeds the 384 MiB limit/,
     );
   });
 
@@ -201,6 +201,10 @@ describe("native write file to folder glue", () => {
     // Empty goes to the host to be refused, rather than quietly writing to the folder root.
     await writer("folder-1", "test.geojson", "hello", { subfolder: "" });
     assert.equal(calls[3].headers?.["x-subfolder"], "");
+    assert.equal("x-keep-existing" in (calls[3].headers ?? {}), false);
+
+    await writer("folder-1", "tile.laz", "hello", { keepExisting: true });
+    assert.equal(calls[4].headers?.["x-keep-existing"], "1");
   });
 
   it("rejects when folderId or fileName is missing or invalid", async () => {

@@ -1216,6 +1216,7 @@ fn write_file_to_folder_in_dir(
     folder: &Path,
     file_name: &str,
     data: &[u8],
+    keep_existing: bool,
 ) -> Result<WriteFileResult, String> {
     if !folder.is_dir() {
         return Err("The chosen folder does not exist or is no longer accessible.".to_string());
@@ -1230,6 +1231,18 @@ fn write_file_to_folder_in_dir(
             return Err("Refusing to write: destination is a symlink.".into());
         }
     }
+    // The reserved name is an empty file, removed again if the write fails.
+    let mut reserved = None;
+    let destination = if keep_existing {
+        let path = reserve_unique_path(folder, &sanitized)?;
+        reserved = Some(PartFile {
+            path: path.clone(),
+            done: false,
+        });
+        path
+    } else {
+        destination
+    };
     let size = data.len() as u64;
     crate::fs_util::write_file_atomic(
         &destination,
@@ -1242,6 +1255,9 @@ fn write_file_to_folder_in_dir(
         },
     )
     .map_err(|error| format!("Could not write file to folder: {error}"))?;
+    if let Some(reserved) = reserved.as_mut() {
+        reserved.done = true;
+    }
 
     Ok(WriteFileResult {
         path: destination.to_string_lossy().into_owned(),
@@ -1277,7 +1293,7 @@ fn write_file_to_folder_core(
             "Unknown download folder id; call pick_download_folder first.".to_string()
         })?
     };
-    write_file_to_folder_in_dir(&folder, file_name, data)
+    write_file_to_folder_in_dir(&folder, file_name, data, false)
 }
 
 /// Write data directly into a folder picked earlier with [`pick_download_folder`].
@@ -1292,7 +1308,8 @@ fn write_file_to_folder_core(
 /// The file arrives as the raw request body and its folder and name as the
 /// `x-folder-id` and `x-file-name` headers, so a large file never passes through
 /// JSON on the main thread. An `x-subfolder` header writes into that folder
-/// inside the picked one instead, made if needed.
+/// inside the picked one instead, made if needed, and an `x-keep-existing` header
+/// writes beside a file of the same name, as `name (1)`, rather than replacing it.
 #[cfg(desktop)]
 #[tauri::command]
 pub(crate) async fn write_file_to_folder(
@@ -1306,6 +1323,7 @@ pub(crate) async fn write_file_to_folder(
         .contains_key("x-subfolder")
         .then(|| decoded_header(request.headers(), "x-subfolder"))
         .transpose()?;
+    let keep_existing = request.headers().contains_key("x-keep-existing");
     let data = body_bytes(request.body())?;
     let folder = {
         let folders = downloads
@@ -1322,7 +1340,7 @@ pub(crate) async fn write_file_to_folder(
             Some(name) => subfolder_in(&folder, &name)?,
             None => folder,
         };
-        write_file_to_folder_in_dir(&target, &file_name, &data)
+        write_file_to_folder_in_dir(&target, &file_name, &data, keep_existing)
     })
     .await
     .map_err(|error| format!("Write task failed: {error}"))?
@@ -1428,7 +1446,7 @@ mod tests {
         let sub = subfolder_in(&dir, "run-1").unwrap();
         assert_eq!(sub, dir.join("run-1"));
         assert_eq!(subfolder_in(&dir, "run-1").unwrap(), sub);
-        write_file_to_folder_in_dir(&sub, "a.part", b"x").unwrap();
+        write_file_to_folder_in_dir(&sub, "a.part", b"x", false).unwrap();
         assert_eq!(fs::read(sub.join("a.part")).unwrap(), b"x");
         assert_eq!(
             subfolder_in(&dir, " ").unwrap_err(),
@@ -1641,6 +1659,24 @@ mod tests {
             fs::read(dir.join("checkpoint.json")).unwrap(),
             b"{\"v\":2,\"checkpoint\":\"done\"}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_can_keep_a_file_of_the_same_name() {
+        let dir =
+            std::env::temp_dir().join(format!("geolibre-keep-existing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let first = write_file_to_folder_in_dir(&dir, "tile.laz", b"first", true).unwrap();
+        let second = write_file_to_folder_in_dir(&dir, "tile.laz", b"second", true).unwrap();
+        assert!(first.path.ends_with("tile.laz"));
+        assert!(second.path.ends_with("tile (1).laz"));
+        assert_eq!(fs::read(dir.join("tile.laz")).unwrap(), b"first");
+        assert_eq!(fs::read(dir.join("tile (1).laz")).unwrap(), b"second");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no temporary file is left");
 
         let _ = fs::remove_dir_all(&dir);
     }

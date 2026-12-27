@@ -229,6 +229,8 @@ export interface DownloadFolder {
     onProgress: (received: number, total: number | null) => void,
     signal: AbortSignal | undefined,
   ): Promise<void>;
+  /** Saves a file made here into the folder, never over a file already there. */
+  write(fileName: string, data: Uint8Array): Promise<void>;
 }
 
 /**
@@ -311,6 +313,20 @@ export function browserDownloadFolder(
         throw error;
       }
     },
+    async write(fileName, data) {
+      const name = await claim(fileName);
+      let writable: Awaited<ReturnType<FileHandle["createWritable"]>> | undefined;
+      try {
+        const handle = await directory.getFileHandle(name, { create: true });
+        writable = await handle.createWritable();
+        await writable.write(data);
+        await writable.close();
+      } catch (error) {
+        await writable?.abort().catch(() => undefined);
+        await directory.removeEntry(name).catch(() => undefined);
+        throw error;
+      }
+    },
   };
 }
 
@@ -348,6 +364,10 @@ export async function pickDownloadTarget(
           onProgress,
           signal,
         });
+      },
+      async write(fileName, data) {
+        if (!app.writeFileToFolder) throw new Error("This app cannot write files into a folder.");
+        await app.writeFileToFolder(folder.id, fileName, data, { keepExisting: true });
       },
     };
   }
