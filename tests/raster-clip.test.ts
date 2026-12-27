@@ -5,7 +5,7 @@ import proj4 from "proj4";
 import { clipAreaOf } from "../packages/plugins/src/plugins/copc-clip";
 import {
   clippedRasterName,
-  clipRaster,
+  clipRasters,
   type RasterClipOptions,
 } from "../packages/plugins/src/plugins/raster-clip";
 import {
@@ -81,7 +81,7 @@ async function clip(
 ) {
   const area = clipAreaOf(bbox, undefined);
   assert.ok(area);
-  return clipRaster(await open(file), area, options);
+  return clipRasters([await open(file)], area, options);
 }
 
 /** Clips and opens the result. */
@@ -129,7 +129,7 @@ for (const [name, type, step] of TYPES) {
     assert.equal(wrong, -1);
     const [x, y] = image.getOrigin();
     assert.ok(Math.abs(x - (10 + 100 / size)) < 1e-9 && Math.abs(y - (50 - 300 / size)) < 1e-9);
-    assert.equal(await tiff.getImageCount(), 1, "nothing was left out, so there is no mask");
+    assert.equal(await tiff.getImageCount(), 2, "an overview, and no mask as nothing was left out");
   });
 }
 
@@ -155,7 +155,7 @@ test("pixels outside a polygon are no-data, or masked when the file has no such 
     return column > row;
   };
   const half = async (file: Uint8Array) => {
-    const result = await clipRaster(await open(file), TRIANGLE);
+    const result = await clipRasters([await open(file)], TRIANGLE);
     assert.ok(result.kind === "part");
     const tiff = await open(result.data);
     const read = async (page: number) =>
@@ -275,4 +275,121 @@ test("says why a file cannot be clipped", async () => {
   });
   await assert.rejects(clip(await flat(), box, { maxBytes: 10 }), { problem: "too-large" });
   assert.equal(clippedRasterName("dem.TIFF"), "dem.clipped.tif");
+});
+
+/** A square of one value in the grid of {@link degrees}, moved by whole or part pixels. */
+const square = async (
+  value: number,
+  column: number,
+  row: number,
+  more: TiffTag[] = [],
+  side = 100,
+) => {
+  const pixels = new Int16Array(side * side).fill(value);
+  return rasterOf(pixels, side, 1, [
+    { code: 33550, type: "double", values: [0.01, 0.01, 0] },
+    { code: 33922, type: "double", values: [0, 0, 0, 10 + column / 100, 50 - row / 100, 0] },
+    { code: 34735, type: "short", values: WGS84 },
+    ...more,
+  ]);
+};
+const NO_DATA: TiffTag = { code: 42113, text: "-1" };
+
+async function merge(files: Uint8Array[], bbox: [number, number, number, number]) {
+  const area = clipAreaOf(bbox, undefined);
+  assert.ok(area);
+  const result = await clipRasters(await Promise.all(files.map(open)), area);
+  assert.ok(result.kind === "part");
+  const tiff = await open(result.data);
+  const image = await tiff.getImage(0);
+  const pixels = (await image.readRasters({ interleave: true })) as unknown as Samples;
+  return { tiff, image, at: (x: number, y: number) => pixels[y * image.getWidth() + x] };
+}
+
+test("neighboring files become one, whichever comes first", async () => {
+  // The second file is up and to the left, so the result starts before the first one does.
+  const files = [await square(5, 0, 0, [NO_DATA]), await square(6, -100, -50, [NO_DATA])];
+  for (const order of [files, files.toReversed()]) {
+    const { image, at } = await merge(order, [9.5, 49.2, 10.5, 50.4]);
+    assert.deepEqual([image.getWidth(), image.getHeight()], [100, 120]);
+    assert.deepEqual(
+      image
+        .getOrigin()
+        .slice(0, 2)
+        .map((v) => Math.round(v * 100)),
+      [950, 5040],
+    );
+    // Left half: the second file down to row 90. Right half: the first from row 40.
+    assert.deepEqual([at(0, 0), at(49, 89), at(49, 90)], [6, 6, -1]);
+    assert.deepEqual([at(50, 39), at(50, 40), at(99, 119)], [-1, 5, 5]);
+  }
+});
+
+test("where files overlap the first with a value is used, and gaps in it are filled", async () => {
+  const holed = new Int16Array(10_000).fill(5);
+  holed[50 * 100 + 60] = -1;
+  const first = await rasterOf(holed, 100, 1, [...degrees(100), NO_DATA]);
+  const second = await square(6, 50, 0, [NO_DATA]);
+  const { at } = await merge([first, second], [10, 49, 11.5, 50]);
+  assert.deepEqual([at(49, 50), at(60, 50), at(61, 50), at(120, 50)], [5, 6, 5, 6]);
+});
+
+test("a gap between files is masked when there is no no-data value", async () => {
+  const { tiff } = await merge(
+    [await square(5, 0, 0), await square(6, 110, 0)],
+    [10, 49, 12.1, 50],
+  );
+  const mask = (await (await tiff.getImage(1)).readRasters({ interleave: true })) as unknown;
+  assert.deepEqual(Array.from((mask as Uint8Array).subarray(98, 112)), [
+    1,
+    1,
+    ...Array(10).fill(0),
+    1,
+    1,
+  ]);
+});
+
+test("files that do not line up are not merged", async () => {
+  const first = await square(5, 0, 0, [NO_DATA]);
+  const box: [number, number, number, number] = [10, 49, 12, 50];
+  const others: Record<string, Uint8Array> = {
+    "half a pixel off": await square(6, 100.5, 0, [NO_DATA]),
+    "another no-data value": await square(6, 100, 0),
+    "another type": await rasterOf(new Uint8Array(10_000), 100, 1, [...degrees(100), NO_DATA]),
+    "another pixel size": await rasterOf(new Int16Array(2500), 50, 1, [...degrees(50), NO_DATA]),
+    "another projection": await rasterOf(new Int16Array(10_000), 100, 1, [
+      ...degrees(100).slice(0, 2),
+      { code: 34735, type: "short", values: UTM16 },
+      NO_DATA,
+    ]),
+  };
+  for (const [what, other] of Object.entries(others)) {
+    await assert.rejects(merge([first, other], box), { problem: "mismatch" }, what);
+  }
+});
+
+test("overviews average measurements, skipping gaps, and pick among codes", async () => {
+  const side = 1100;
+  for (const [type, expected] of [
+    [Float32Array, 2],
+    [Uint8Array, 1],
+  ] as const) {
+    // Every block of four pixels is 1, 2, 3 and no data.
+    const pixels = new type(side * side);
+    for (let i = 0; i < pixels.length; i++) {
+      pixels[i] = [1, 2, 3, 200][(Math.floor(i / side) % 2) * 2 + ((i % side) % 2)];
+    }
+    const file = await rasterOf(pixels, side, 1, [...degrees(side), { code: 42113, text: "200" }]);
+    const edge = 2 / side;
+    const { tiff } = await part(file, [10 + edge, 49 + edge, 11 - edge, 50 - edge]);
+    const sizes: number[] = [];
+    for (let i = 0; i < (await tiff.getImageCount()); i++) {
+      const image = await tiff.getImage(i);
+      sizes.push(image.getWidth());
+      if (!i) continue;
+      const values = (await image.readRasters({ interleave: true })) as unknown as Samples;
+      assert.ok(values.every((value) => value === expected));
+    }
+    assert.deepEqual(sizes, [1096, 548, 274]);
+  }
 });

@@ -123,7 +123,10 @@ import {
   MIN_PARALLEL_DOWNLOADS,
   pickDownloadTarget,
   planDownloads,
+  type DownloadJob,
+  type DownloadOutcome,
   runDownloads,
+  safeName,
 } from "./stac-downloads";
 import { el, saveBinaryFileWithHost, setDisabled } from "../panel-dom";
 import { addVectorLayersFromUrl } from "./maplibre-vector";
@@ -338,6 +341,9 @@ export interface StacLabels extends PointFilterLabels {
   downloadClip: string;
   downloadClipHint: string;
   downloadClipUnavailable: string;
+  downloadMerge: string;
+  downloadMergeHint: string;
+  downloadNotMerged: string;
   clipRasterNoCrs: string;
   clipRasterTooLarge: string;
   clipRasterUnsupported: string;
@@ -581,6 +587,11 @@ let labels: StacLabels = {
     "Save only what is inside the area of the last search. Works for GeoTIFF rasters and COPC point clouds, and fetches only the parts of each file it needs",
   downloadClipUnavailable:
     "The last search had no area to clip to. Search within the map extent, a box or a polygon",
+  downloadMerge: "Merge into one file",
+  downloadMergeHint:
+    "Save the clipped rasters as one GeoTIFF. Where they overlap, the one listed first is used. Rasters that differ in projection, pixel size or bands are saved separately",
+  downloadNotMerged:
+    "The rasters differ in projection, pixel size, position or bands, so they were saved separately.",
   clipRasterNoCrs: "its position or coordinate system could not be read, so it cannot be clipped",
   clipRasterTooLarge: "the part to keep is too large to clip at once; search a smaller area",
   clipRasterUnsupported: "this kind of raster cannot be clipped",
@@ -767,6 +778,14 @@ function field(label: string, type = "text"): { wrap: HTMLElement; input: HTMLIn
   return { wrap, input };
 }
 
+/** The name of a file merged from the chosen asset of several results: their collection's, if they share one. */
+function mergedRasterName(jobs: readonly DownloadJob[], key: string): string {
+  const collections = new Set(jobs.map(({ item }) => item.collection));
+  const [collection] = collections;
+  const name = collections.size === 1 && collection ? collection : key;
+  return `${safeName(name) || "mosaic"}.merged.tif`;
+}
+
 /** Most rasters clipped at once. */
 const MAX_PARALLEL_CLIPS = 3;
 
@@ -777,6 +796,7 @@ function rasterClipProblem(error: unknown): unknown {
     "no-crs": labels.clipRasterNoCrs,
     "too-large": labels.clipRasterTooLarge,
     unsupported: labels.clipRasterUnsupported,
+    mismatch: labels.downloadNotMerged,
   }[error.problem];
   return new Error(message, { cause: error });
 }
@@ -2389,7 +2409,12 @@ function buildPanel(container: HTMLElement): () => void {
   const clipBox = el("input");
   clipBox.type = "checkbox";
   clipRow.append(clipBox, el("span", labels.downloadClip));
-  downloadRow.append(bulkDownloadSelect, clipRow, parallelWrap, bulkDownloadButton);
+  const mergeRow = el("label");
+  const mergeBox = el("input");
+  mergeBox.type = "checkbox";
+  mergeRow.title = labels.downloadMergeHint;
+  mergeRow.append(mergeBox, el("span", labels.downloadMerge));
+  downloadRow.append(bulkDownloadSelect, clipRow, mergeRow, parallelWrap, bulkDownloadButton);
   const progressRow = el("div");
   progressRow.style.cssText = `${style.row}align-items:center;display:none;`;
   const progressText = el("span");
@@ -2448,7 +2473,17 @@ function buildPanel(container: HTMLElement): () => void {
   const isGeoTiff = (asset: StacAsset): boolean => assetFormat(asset) === "cog";
   const canClip = (): boolean => someChosenAsset((asset) => isCopcAsset(asset) || isGeoTiff(asset));
 
-  /** Offers the point filter and the clip only where they do something. */
+  /** Whether two or more rasters are to be clipped, which can then be merged. */
+  const canMerge = (): boolean => {
+    if (!resultsArea || !clipBox.checked) return false;
+    const chosen = checkedItems().map((item) => item.assets?.[bulkDownloadSelect.value]);
+    const files = chosen.filter(
+      (asset) => asset && isDownloadableHref(asset.href) && isGeoTiff(asset),
+    );
+    return new Set(files.map((asset) => asset?.href)).size > 1;
+  };
+
+  /** Offers the point filter, the clip and the merge only where they do something. */
   const updateSubsetControls = (): void => {
     pointFilter.element.style.display = canFilterPoints() ? "" : "none";
     const available = Boolean(resultsArea);
@@ -2456,6 +2491,7 @@ function buildPanel(container: HTMLElement): () => void {
     clipRow.style.cssText =
       `flex:1 1 100%;gap:5px;align-items:center;cursor:pointer;display:${canClip() ? "flex" : "none"};` +
       `opacity:${available ? 1 : 0.5};`;
+    mergeRow.style.cssText = `flex:1 1 100%;gap:5px;align-items:center;cursor:pointer;display:${canMerge() ? "flex" : "none"};`;
     clipRow.title = available ? labels.downloadClipHint : labels.downloadClipUnavailable;
   };
 
@@ -2544,6 +2580,7 @@ function buildPanel(container: HTMLElement): () => void {
     setDisabled(bulkDownloadButton, bulkBusy || !canDownloadToFolder(appRef));
     updateSubsetControls();
   });
+  clipBox.addEventListener("change", updateSubsetControls);
   bulkDownloadButton.addEventListener("click", async () => {
     const key = bulkDownloadSelect.value;
     const using = connection;
@@ -2562,6 +2599,8 @@ function buildPanel(container: HTMLElement): () => void {
     const filter = canFilterPoints() ? pointFilter.filter() : {};
     const clip = canClip() && clipBox.checked ? resultsArea : undefined;
     const subsettingPoints = canFilterPoints() && (isFiltering(filter) || Boolean(clip));
+    const merging = canMerge() && mergeBox.checked;
+    let notMerged = false;
     /** Files the clip left nothing of. */
     const missed: string[] = [];
     if (keepsNothing(filter)) {
@@ -2583,56 +2622,94 @@ function buildPanel(container: HTMLElement): () => void {
       downloadAbort = abort;
       controller.signal.addEventListener("abort", abandon, { once: true });
       updateSelectionBar();
-      const outcome = await runDownloads(
-        jobs,
-        async (job, onProgress, signal) => {
-          // Signed as each file starts, so a token cannot expire while the file waits its turn.
-          const url = await readableHref(using, job.item, job.href, signal);
-          if (clip && isGeoTiff(job.item.assets?.[key] ?? { href: job.href })) {
-            const part = await runRasterClip({ url, area: clip }, { onProgress, signal }).catch(
+      const saveOne = async (
+        job: DownloadJob,
+        onProgress: (received: number, total: number | null) => void,
+        signal: AbortSignal | undefined,
+      ): Promise<void> => {
+        // Signed as each file starts, so a token cannot expire while the file waits its turn.
+        const url = await readableHref(using, job.item, job.href, signal);
+        if (clip && isGeoTiff(job.item.assets?.[key] ?? { href: job.href })) {
+          const part = await runRasterClip(
+            { urls: [url], area: clip },
+            { onProgress, signal },
+          ).catch((error: unknown) => {
+            throw rasterClipProblem(error);
+          });
+          if (part.kind === "empty") missed.push(job.fileName);
+          else if (part.kind === "part") {
+            await folder.write(clippedRasterName(job.fileName), part.data);
+          } else await folder.save(url, job.fileName, onProgress, signal);
+          return;
+        }
+        if (!subsettingPoints) {
+          await folder.save(url, job.fileName, onProgress, signal);
+          return;
+        }
+        const subset = await runCopcSubset({ url, filter, clip }, { onProgress, signal }).catch(
+          (error: unknown) => {
+            throw subsetProblem(error);
+          },
+        );
+        invalidReturns += subset.invalidReturns;
+        isolated += subset.isolated;
+        if (!subset.data) {
+          empty.push(job.fileName);
+          return;
+        }
+        await folder.write(filteredFileName(job.fileName, isFiltering(filter)), subset.data);
+        kept += subset.kept;
+      };
+      const options: Parameters<typeof runDownloads>[2] = {
+        // What is made here is held in memory until it is saved: points one file at a time, and
+        // rasters, which take less, a few.
+        parallel: subsettingPoints
+          ? 1
+          : Math.min(
+              clip ? MAX_PARALLEL_CLIPS : MAX_PARALLEL_DOWNLOADS,
+              clampParallelDownloads(Number(parallelInput.value)),
+            ),
+        signal: abort.signal,
+        onProgress: ({ done, total, percent }) => {
+          progressText.textContent = labels.downloadProgress(done, total, percent);
+        },
+      };
+      const isRasterJob = (job: DownloadJob): boolean =>
+        isGeoTiff(job.item.assets?.[key] ?? { href: job.href });
+      const rasters = merging ? jobs.filter(isRasterJob) : [];
+      let outcome: DownloadOutcome;
+      if (clip && rasters.length > 1) {
+        const merged = { ...rasters[0], fileName: mergedRasterName(rasters, key) };
+        outcome = await runDownloads(
+          [merged, ...jobs.filter((job) => !isRasterJob(job))],
+          async (job, onProgress, signal) => {
+            if (job !== merged) return saveOne(job, onProgress, signal);
+            const urls = await Promise.all(
+              rasters.map(({ item, href }) => readableHref(using, item, href, signal)),
+            );
+            const result = await runRasterClip({ urls, area: clip }, { onProgress, signal }).catch(
               (error: unknown) => {
-                throw rasterClipProblem(error);
+                if (!(error instanceof RasterClipError && error.problem === "mismatch")) {
+                  throw rasterClipProblem(error);
+                }
+                notMerged = true;
               },
             );
-            if (part.kind === "empty") missed.push(job.fileName);
-            else if (part.kind === "part") {
-              await folder.write(clippedRasterName(job.fileName), part.data);
-            } else await folder.save(url, job.fileName, onProgress, signal);
-            return;
-          }
-          if (!subsettingPoints) {
-            await folder.save(url, job.fileName, onProgress, signal);
-            return;
-          }
-          const subset = await runCopcSubset({ url, filter, clip }, { onProgress, signal }).catch(
-            (error: unknown) => {
-              throw subsetProblem(error);
-            },
-          );
-          invalidReturns += subset.invalidReturns;
-          isolated += subset.isolated;
-          if (!subset.data) {
-            empty.push(job.fileName);
-            return;
-          }
-          await folder.write(filteredFileName(job.fileName, isFiltering(filter)), subset.data);
-          kept += subset.kept;
-        },
-        {
-          // What is made here is held in memory until it is saved: points one file at a time, and
-          // rasters, which take less, a few.
-          parallel: subsettingPoints
-            ? 1
-            : Math.min(
-                clip ? MAX_PARALLEL_CLIPS : MAX_PARALLEL_DOWNLOADS,
-                clampParallelDownloads(Number(parallelInput.value)),
-              ),
-          signal: abort.signal,
-          onProgress: ({ done, total, percent }) => {
-            progressText.textContent = labels.downloadProgress(done, total, percent);
+            if (result?.kind === "part") await folder.write(merged.fileName, result.data);
+            else if (result) missed.push(merged.fileName);
           },
-        },
-      );
+          options,
+        );
+        if (notMerged) {
+          outcome.completed = outcome.completed.filter((job) => job !== merged);
+          if (!outcome.cancelled) {
+            const apart = await runDownloads(rasters, saveOne, options);
+            outcome.completed.push(...apart.completed);
+            outcome.failed.push(...apart.failed);
+            outcome.cancelled = apart.cancelled;
+          }
+        }
+      } else outcome = await runDownloads(jobs, saveOne, options);
       if (disposed) return;
       const saved = outcome.completed.length - empty.length - missed.length;
       const notes = [
@@ -2641,6 +2718,7 @@ function buildPanel(container: HTMLElement): () => void {
           : labels.downloadDone(saved, folder.label),
         kept ? labels.pointFilterKept(kept) : "",
         empty.length ? labels.pointFilterEmpty(empty.length, nameList(empty)) : "",
+        notMerged ? labels.downloadNotMerged : "",
         missed.length ? labels.clipEmpty(missed.length, nameList(missed)) : "",
         invalidReturns ? labels.pointFilterInvalidReturns(invalidReturns) : "",
         isolated ? labels.pointFilterIsolated(isolated) : "",

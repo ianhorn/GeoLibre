@@ -1,26 +1,18 @@
 /**
- * The part of a remote GeoTIFF inside an area, as a GeoTIFF of its own.
+ * The part of one or more remote GeoTIFFs inside an area, as one GeoTIFF.
  *
  * Only the blocks the area overlaps are fetched. Pixels keep their type, values and position: there
- * is no resampling. The area is projected into the file's pixels, and a pixel is inside when its
- * center is. Pixels outside, in the corners a rectangle of pixels has to include, become no-data
- * where the file has a no-data value, transparent where it has an alpha band, and otherwise are
- * marked by a mask in the file, as GDAL does.
+ * is no resampling, so files are only merged when their pixels line up. The area is projected into
+ * those pixels, and a pixel is inside when its center is. Pixels outside, in the corners a rectangle
+ * of pixels has to include, become no-data where the file has a no-data value, transparent where it
+ * has an alpha band, and otherwise are marked by a mask in the file, as GDAL does.
  */
 import type { GeoTIFF, GeoTIFFImage } from "geotiff";
 import proj4 from "proj4";
 import { type ClipArea, projectClip, type ProjectedClip } from "./copc-clip";
 import { geoKeysProjection } from "./geokeys-projection";
-import {
-  deflate,
-  predict,
-  predictorOf,
-  sampleFormat,
-  type Samples,
-  TILE,
-  type TiffTag,
-  tiffFile,
-} from "./tiled-tiff";
+import { RasterPyramid, type SamplesType } from "./raster-pyramid";
+import { type Samples, TILE, type TiffTag, tiffFile } from "./tiled-tiff";
 
 /** Most compressed bytes one result may hold: they are in memory until saved. */
 export const MAX_CLIP_BYTES = 1024 ** 3;
@@ -28,7 +20,7 @@ export const MAX_CLIP_BYTES = 1024 ** 3;
 const READ_BYTES = 32 * 1024 * 1024;
 
 /** Why a raster could not be clipped, for the panel to put in the user's language. */
-export type RasterClipProblem = "no-crs" | "too-large" | "unsupported";
+export type RasterClipProblem = "no-crs" | "too-large" | "unsupported" | "mismatch";
 
 export class RasterClipError extends Error {
   constructor(
@@ -41,9 +33,9 @@ export class RasterClipError extends Error {
 }
 
 export type RasterClip =
-  /** The area holds none of the file. */
+  /** The area holds none of the files. */
   | { kind: "empty" }
-  /** The area holds all of the file, so the file itself is the answer. */
+  /** There is one file and the area holds all of it, so the file itself is the answer. */
   | { kind: "whole" }
   | { kind: "part"; data: Uint8Array };
 
@@ -103,27 +95,122 @@ async function placementOf(image: GeoTIFFImage): Promise<Placement> {
   throw new RasterClipError("no-crs", "The file does not say where its pixels are.");
 }
 
-/** The area in the file's pixels: x is the column and y the row, counted from the outer corner. */
-async function clipInPixels(
-  image: GeoTIFFImage,
-  affine: Affine,
-  area: ClipArea,
-): Promise<ProjectedClip> {
+/** One of the files, open. */
+interface Source {
+  image: GeoTIFFImage;
+  mask?: GeoTIFFImage;
+  width: number;
+  height: number;
+  samples: number;
+  type: SamplesType;
+  photometric: number;
+  fromYCbCr: boolean;
+  hasAlpha: boolean;
+  noData: number | null;
+  placement: Placement;
+  /** The proj4 definition of its CRS. */
+  projection: string;
+  /** Where the file places pixels by their centers, the corner is half a pixel before. */
+  half: number;
+}
+
+async function sourceOf(tiff: GeoTIFF): Promise<Source> {
+  const { image, mask } = await pagesOf(tiff);
+  const samples = image.getSamplesPerPixel();
+  for (let i = 1; i < samples; i++) {
+    if (
+      image.getBitsPerSample(i) !== image.getBitsPerSample(0) ||
+      image.getSampleFormat(i) !== image.getSampleFormat(0)
+    ) {
+      throw new RasterClipError("unsupported", "The bands of the file differ in type.");
+    }
+  }
+  const placement = await placementOf(image);
   const geoKeys = (image.getGeoKeys() ?? undefined) as Record<string, unknown> | undefined;
-  const definition = await geoKeysProjection(geoKeys);
-  if (!definition) {
+  const projection = await geoKeysProjection(geoKeys);
+  if (!projection) {
     throw new RasterClipError("no-crs", "The file has no coordinate system that can be read.");
   }
-  // Where the file places pixels by their centers, the corner is half a pixel before.
-  const half = Number(geoKeys?.GTRasterTypeGeoKey) === 2 ? 0.5 : 0;
-  const [a, b, c, d, e, f] = affine;
+  const colors = Number((await tagOf(image, 262)) ?? 1);
+  const fromYCbCr = colors === 6 && samples === 3;
+  const extra = (await tagOf(image, 338)) as ArrayLike<number> | number | undefined;
+  const lastExtra = typeof extra === "number" ? extra : extra?.[extra.length - 1];
+  const one = image.getArrayForSample(0, 1) as Samples;
+  return {
+    image,
+    mask,
+    width: image.getWidth(),
+    height: image.getHeight(),
+    samples,
+    type: one.constructor as SamplesType,
+    photometric: fromYCbCr ? 2 : colors,
+    fromYCbCr,
+    hasAlpha: lastExtra === 1 || lastExtra === 2,
+    noData: usableNoData(image, one),
+    placement,
+    projection,
+    half: Number(geoKeys?.GTRasterTypeGeoKey) === 2 ? 0.5 : 0,
+  };
+}
+
+/** How far from whole a file's offset may be, in pixels, and still count as lined up. */
+const ALIGNED = 0.01;
+
+/**
+ * Where a file's first pixel falls among the pixels of the first file.
+ *
+ * @throws {RasterClipError} `mismatch` if they cannot be one image without resampling.
+ */
+async function offsetIn(first: Source, source: Source): Promise<[number, number]> {
+  const mismatch = (what: string) =>
+    new RasterClipError("mismatch", `The files differ in ${what}, so they cannot be merged.`);
+  if (source.projection !== first.projection || source.half !== first.half) {
+    throw mismatch("projection");
+  }
+  if (
+    source.samples !== first.samples ||
+    source.type !== first.type ||
+    source.photometric !== first.photometric ||
+    source.hasAlpha !== first.hasAlpha
+  ) {
+    throw mismatch("bands");
+  }
+  // A value one file uses for no data may be a real one in the other.
+  if (!Object.is(source.noData, first.noData)) throw mismatch("no-data value");
+  if (first.photometric === 3) {
+    const [mine, theirs] = await Promise.all([tagOf(first.image, 320), tagOf(source.image, 320)]);
+    if (String(mine) !== String(theirs)) throw mismatch("colors");
+  }
+  const [a, b, c, d, e, f] = first.placement.affine;
+  const other = source.placement.affine;
   const determinant = a * e - b * d;
-  const converter = proj4("EPSG:4326", definition);
+  // Over the whole file the difference in pixel size may not add up to a shift.
+  const span = Math.max(source.width, source.height);
+  const pixel = Math.sqrt(Math.abs(determinant));
+  for (const i of [0, 1, 3, 4]) {
+    if ((Math.abs(other[i] - first.placement.affine[i]) / pixel) * span > ALIGNED) {
+      throw mismatch("pixel size");
+    }
+  }
+  const column = (e * (other[2] - c) - b * (other[5] - f)) / determinant;
+  const row = (a * (other[5] - f) - d * (other[2] - c)) / determinant;
+  const whole: [number, number] = [Math.round(column), Math.round(row)];
+  if (Math.abs(column - whole[0]) > ALIGNED || Math.abs(row - whole[1]) > ALIGNED) {
+    throw mismatch("pixel position");
+  }
+  return whole;
+}
+
+/** The area in the file's pixels: x is the column and y the row, counted from the outer corner. */
+function clipInPixels(source: Source, area: ClipArea): ProjectedClip {
+  const [a, b, c, d, e, f] = source.placement.affine;
+  const determinant = a * e - b * d;
+  const converter = proj4("EPSG:4326", source.projection);
   return projectClip(area, (position) => {
     const [x, y] = converter.forward(position) as [number, number];
     return [
-      (e * (x - c) - b * (y - f)) / determinant + half,
-      (a * (y - f) - d * (x - c)) / determinant + half,
+      (e * (x - c) - b * (y - f)) / determinant + source.half,
+      (a * (y - f) - d * (x - c)) / determinant + source.half,
     ];
   });
 }
@@ -149,12 +236,16 @@ async function pagesOf(tiff: GeoTIFF): Promise<{ image: GeoTIFFImage; mask?: Geo
   return { image };
 }
 
-/** The tags that say what the pixels mean, which a part of the file shares with the whole. */
-async function meaningTags(image: GeoTIFFImage, photometric: number): Promise<TiffTag[]> {
-  const tags: TiffTag[] = [{ code: 262, type: "short", values: [photometric] }];
+/** The tags that say what the pixels mean: how each image looks, and what is said once for the file. */
+async function meaningTags(
+  image: GeoTIFFImage,
+  photometric: number,
+): Promise<{ look: TiffTag[]; whole: TiffTag[] }> {
+  const whole: TiffTag[] = [];
+  const look: TiffTag[] = [{ code: 262, type: "short", values: [photometric] }];
   const extra = (await tagOf(image, 338)) as ArrayLike<number> | number | undefined;
   if (extra !== undefined) {
-    tags.push({ code: 338, type: "short", values: typeof extra === "number" ? [extra] : extra });
+    look.push({ code: 338, type: "short", values: typeof extra === "number" ? [extra] : extra });
   }
   if (photometric === 3) {
     const colors = (await tagOf(image, 320)) as ArrayLike<number>;
@@ -165,12 +256,12 @@ async function meaningTags(image: GeoTIFFImage, photometric: number): Promise<Ti
     for (let channel = 0; channel < 3; channel++) {
       for (let i = 0; i < entries; i++) values[channel * size + i] = colors[channel * entries + i];
     }
-    tags.push({ code: 320, type: "short", values });
+    look.push({ code: 320, type: "short", values });
   }
   const keys = (await tagOf(image, 34735)) as ArrayLike<number> | undefined;
-  if (keys) tags.push({ code: 34735, type: "short", values: keys });
+  if (keys) whole.push({ code: 34735, type: "short", values: keys });
   const numbers = (await tagOf(image, 34736)) as ArrayLike<number> | undefined;
-  if (numbers) tags.push({ code: 34736, type: "double", values: numbers });
+  if (numbers) whole.push({ code: 34736, type: "double", values: numbers });
   for (const code of [34737, 42112, 42113]) {
     const text = await tagOf(image, code);
     if (typeof text !== "string") continue;
@@ -179,9 +270,9 @@ async function meaningTags(image: GeoTIFFImage, photometric: number): Promise<Ti
       code === 42112
         ? text.replace(/\s*<Item\b[^>]*\bname="STATISTICS_[^>]*>[^<]*<\/Item>/g, "")
         : text;
-    tags.push({ code, text: kept.replace(/\0+$/, "") });
+    whole.push({ code, text: kept.replace(/\0+$/, "") });
   }
-  return tags;
+  return { look, whole };
 }
 
 /** JPEG's own colors as red, green and blue, in place. */
@@ -210,158 +301,186 @@ function usableNoData(image: GeoTIFFImage, pixels: Samples): number | null {
     : null;
 }
 
+/** The columns and rows of a rectangle of pixels: left, top, right, bottom. */
+type Window = [number, number, number, number];
+
+const overlap = (a: Window, b: Window): Window | null => {
+  const both: Window = [
+    Math.max(a[0], b[0]),
+    Math.max(a[1], b[1]),
+    Math.min(a[2], b[2]),
+    Math.min(a[3], b[3]),
+  ];
+  return both[0] < both[2] && both[1] < both[3] ? both : null;
+};
+
+/** A file placed among the pixels of the first, and the part of it to read. */
+interface Piece {
+  source: Source;
+  offset: [number, number];
+  window: Window;
+}
+
+/** Rows of the result being put together. */
+interface Rows {
+  window: Window;
+  pixels: Samples;
+  /** For each pixel, whether it has a value yet. */
+  valid: Uint8Array;
+}
+
 /**
- * Clips a GeoTIFF.
+ * Reads what a file has for some rows and puts it where no file before it had a value.
  *
- * @param tiff - The open file.
+ * @returns Whether any pixel was inside the area.
+ */
+async function paint(rows: Rows, piece: Piece, clip: ProjectedClip): Promise<boolean> {
+  const part = overlap(rows.window, piece.window);
+  if (!part) return false;
+  const { source, offset } = piece;
+  const { samples, noData, hasAlpha } = source;
+  const window = part.map((value, i) => value - offset[i % 2]);
+  const [pixels, unmasked] = await Promise.all([
+    source.image.readRasters({ window, interleave: true }) as unknown as Promise<Samples>,
+    source.mask?.readRasters({ window, interleave: true }) as unknown as
+      | Promise<Uint8Array>
+      | undefined,
+  ]);
+  if (source.fromYCbCr) yCbCrToRgb(pixels as Uint8Array);
+  const held = pixels.slice(0, 1);
+  held[0] = noData ?? 0;
+  const empty = noData === null ? undefined : held[0];
+  /** Whether a pixel holds a value, going by the file itself. */
+  const hasValue = (pixel: number): boolean => {
+    if (unmasked && !unmasked[pixel]) return false;
+    if (hasAlpha && !pixels[pixel * samples + samples - 1]) return false;
+    if (empty === undefined) return true;
+    for (let i = 0; i < samples; i++) {
+      const value = pixels[pixel * samples + i];
+      if (value !== empty && !(Number.isNaN(value) && Number.isNaN(empty))) return true;
+    }
+    return false;
+  };
+  const [left, top, right, bottom] = part;
+  const width = right - left;
+  const outWidth = rows.window[2] - rows.window[0];
+  let any = false;
+  // In blocks, most of which the clip settles whole.
+  for (let y = top; y < bottom; y += TILE) {
+    for (let x = left; x < right; x += TILE) {
+      const endX = Math.min(right, x + TILE);
+      const endY = Math.min(bottom, y + TILE);
+      const within = clip.forBox([x, y, endX, endY]);
+      if (within === "outside") continue;
+      for (let row = y; row < endY; row++) {
+        const from = (row - top) * width - left;
+        const to = (row - rows.window[1]) * outWidth - rows.window[0];
+        for (let column = x; column < endX; column++) {
+          if (within !== "inside" && !within(column + 0.5, row + 0.5)) continue;
+          any = true;
+          const target = to + column;
+          if (rows.valid[target] || !hasValue(from + column)) continue;
+          rows.valid[target] = 1;
+          for (let i = 0; i < samples; i++) {
+            rows.pixels[target * samples + i] = pixels[(from + column) * samples + i];
+          }
+        }
+      }
+    }
+  }
+  return any;
+}
+
+/**
+ * Clips GeoTIFFs and merges them into one. Where files overlap, the first with a value has the say.
+ *
+ * @param tiffs - The open files, at least one.
  * @param area - The area in longitude and latitude.
  * @param options - Progress and limits.
- * @returns The part inside, or that it is all or none of the file.
- * @throws {RasterClipError} If the file cannot be placed or read, or the part is too large.
+ * @returns The part inside, or that it is all of a single file or none of any.
+ * @throws {RasterClipError} If a file cannot be placed or read, the files do not line up, or the
+ *   part is too large.
  */
-export async function clipRaster(
-  tiff: GeoTIFF,
+export async function clipRasters(
+  tiffs: readonly GeoTIFF[],
   area: ClipArea,
   options: RasterClipOptions = {},
 ): Promise<RasterClip> {
-  const { image, mask: sourceMask } = await pagesOf(tiff);
-  const fullWidth = image.getWidth();
-  const fullHeight = image.getHeight();
-  const placement = await placementOf(image);
-  const clip = await clipInPixels(image, placement.affine, area);
-
-  const all = clip.forBox([0, 0, fullWidth, fullHeight]);
-  if (all === "inside") return { kind: "whole" };
+  const sources = await Promise.all(tiffs.map(sourceOf));
+  const [first] = sources;
+  const clip = clipInPixels(first, area);
   const [minX, minY, maxX, maxY] = clip.bounds;
   // A pixel counts by its center, so the ones the edge only grazes are left out.
-  const left = Math.max(0, Math.ceil(minX - 0.5));
-  const top = Math.max(0, Math.ceil(minY - 0.5));
-  const right = Math.min(fullWidth, Math.floor(maxX - 0.5) + 1);
-  const bottom = Math.min(fullHeight, Math.floor(maxY - 0.5) + 1);
+  const wanted: Window = [
+    Math.ceil(minX - 0.5),
+    Math.ceil(minY - 0.5),
+    Math.floor(maxX - 0.5) + 1,
+    Math.floor(maxY - 0.5) + 1,
+  ];
+  const pieces: Piece[] = [];
+  for (const source of sources) {
+    const offset = await offsetIn(first, source);
+    const extent: Window = [
+      offset[0],
+      offset[1],
+      offset[0] + source.width,
+      offset[1] + source.height,
+    ];
+    const within = clip.forBox(extent);
+    if (within === "inside" && sources.length === 1) return { kind: "whole" };
+    const window = within === "outside" ? null : overlap(extent, wanted);
+    if (window) pieces.push({ source, offset, window });
+  }
+  if (!pieces.length) return { kind: "empty" };
+  const left = Math.min(...pieces.map(({ window }) => window[0]));
+  const top = Math.min(...pieces.map(({ window }) => window[1]));
+  const right = Math.max(...pieces.map(({ window }) => window[2]));
+  const bottom = Math.max(...pieces.map(({ window }) => window[3]));
   const width = right - left;
   const height = bottom - top;
-  if (all === "outside" || width <= 0 || height <= 0) return { kind: "empty" };
 
-  const samples = image.getSamplesPerPixel();
-  for (let i = 1; i < samples; i++) {
-    if (
-      image.getBitsPerSample(i) !== image.getBitsPerSample(0) ||
-      image.getSampleFormat(i) !== image.getSampleFormat(0)
-    ) {
-      throw new RasterClipError("unsupported", "The bands of the file differ in type.");
-    }
-  }
-  const sourceColors = Number((await tagOf(image, 262)) ?? 1);
-  const fromYCbCr = sourceColors === 6 && samples === 3;
-  const extra = (await tagOf(image, 338)) as ArrayLike<number> | number | undefined;
-  const lastExtra = typeof extra === "number" ? extra : extra?.[extra.length - 1];
-  const hasAlpha = lastExtra === 1 || lastExtra === 2;
-
-  const pixelBytes = image.getBytesPerPixel();
-  const tileRows = Math.max(1, Math.floor(READ_BYTES / (width * TILE * pixelBytes)));
-  const across = Math.ceil(width / TILE);
-  const tiles: Uint8Array[] = [];
-  const maskTiles: Uint8Array[] = [];
+  const { samples, type, noData, hasAlpha, photometric } = first;
+  const fill = noData ?? 0;
+  const float = new type(1);
+  const pyramid = new RasterPyramid(width, height, {
+    samples,
+    type,
+    fill,
+    // One band of whole numbers may be codes, which have no average.
+    average:
+      photometric !== 3 &&
+      (samples > 1 || float instanceof Float32Array || float instanceof Float64Array),
+    mask: (noData === null && !hasAlpha) || pieces.some(({ source }) => source.mask),
+  });
+  const rowBytes = width * samples * float.BYTES_PER_ELEMENT;
+  const step = TILE * Math.max(1, Math.floor(READ_BYTES / (rowBytes * TILE)));
   const maxBytes = options.maxBytes ?? MAX_CLIP_BYTES;
-  let size = 0;
-  let kept = false;
-  let dropped = false;
-  let kind: { bits: number; format: number; predictor: number } | undefined;
-  /** Whether what is left out is marked by a mask, for want of another way. */
-  let masked = false;
-  const total = width * height * pixelBytes;
-  options.onProgress?.(0, total);
-
-  for (let y = 0; y < height; y += tileRows * TILE) {
-    const rows = Math.min(tileRows * TILE, height - y);
-    const window = [left, top + y, right, top + y + rows];
-    const [pixels, valid] = await Promise.all([
-      image.readRasters({ window, interleave: true }) as unknown as Promise<Samples>,
-      sourceMask?.readRasters({ window, interleave: true }) as unknown as
-        | Promise<Uint8Array>
-        | undefined,
-    ]);
-    if (fromYCbCr) yCbCrToRgb(pixels as Uint8Array);
-    const noData = usableNoData(image, pixels);
-    masked = noData === null && !hasAlpha;
-    const fill = noData ?? 0;
-    kind = {
-      bits: pixels.BYTES_PER_ELEMENT * 8,
-      format: sampleFormat(pixels),
-      predictor: predictorOf(pixels),
+  let any = false;
+  options.onProgress?.(0, height * rowBytes);
+  for (let y = top; y < bottom; y += step) {
+    const end = Math.min(bottom, y + step);
+    const pixels = new type((end - y) * width * samples);
+    if (fill) pixels.fill(fill);
+    const rows: Rows = {
+      window: [left, y, right, end],
+      pixels,
+      valid: new Uint8Array((end - y) * width),
     };
-    const jobs: Promise<Uint8Array>[] = [];
-    const maskJobs: Promise<Uint8Array>[] = [];
-    for (let tileY = 0; tileY < rows; tileY += TILE) {
-      for (let tileX = 0; tileX < across * TILE; tileX += TILE) {
-        const tileWidth = Math.min(TILE, width - tileX);
-        const tileHeight = Math.min(TILE, rows - tileY);
-        const tile = pixels.slice(0, 0).constructor as new (length: number) => Samples;
-        const out = new tile(TILE * TILE * samples).fill(fill) as Samples;
-        const bits = new Uint8Array((TILE * TILE) / 8);
-        const x0 = left + tileX;
-        const y0 = top + y + tileY;
-        const within = clip.forBox([x0, y0, x0 + tileWidth, y0 + tileHeight]);
-        for (let row = 0; row < tileHeight; row++) {
-          const from = (tileY + row) * width + tileX;
-          const to = row * TILE;
-          for (let column = 0; column < tileWidth; column++) {
-            const inside =
-              within === "inside" ||
-              (within !== "outside" && within(x0 + column + 0.5, y0 + row + 0.5));
-            if (!inside) {
-              dropped = true;
-              continue;
-            }
-            kept = true;
-            const source = (from + column) * samples;
-            const target = (to + column) * samples;
-            for (let i = 0; i < samples; i++) out[target + i] = pixels[source + i];
-            if (valid && !valid[from + column]) dropped = true;
-            else bits[(to + column) >> 3] |= 128 >> (column & 7);
-          }
-        }
-        jobs.push(deflate(predict(out, samples)));
-        if (masked || valid) maskJobs.push(deflate(bits));
-      }
-    }
-    for (const tile of await Promise.all(jobs)) {
-      tiles.push(tile);
-      size += tile.length;
-    }
-    for (const tile of await Promise.all(maskJobs)) {
-      maskTiles.push(tile);
-      size += tile.length;
-    }
-    if (size > maxBytes) {
+    // One after another, so that the first file with a value is the one that has the say.
+    for (const piece of pieces) if (await paint(rows, piece, clip)) any = true;
+    await pyramid.push(rows.pixels, rows.valid);
+    if (pyramid.size > maxBytes) {
       throw new RasterClipError("too-large", "The part to keep is too large to hold in memory.");
     }
-    options.onProgress?.((y + rows) * width * pixelBytes, total);
+    options.onProgress?.((end - top) * rowBytes, height * rowBytes);
   }
-  if (!kept || !kind) return { kind: "empty" };
-
-  const page = { width, height, samples, ...kind, tiles };
-  const tags = [
-    ...(await meaningTags(image, fromYCbCr ? 2 : sourceColors)),
-    ...placement.tagsFrom(left, top),
-  ];
-  const pages = [{ ...page, tags }];
-  if (dropped && maskTiles.length) {
-    pages.push({
-      width,
-      height,
-      samples: 1,
-      bits: 1,
-      format: 1,
-      predictor: 1,
-      tiles: maskTiles,
-      tags: [
-        { code: 254, type: "long", values: [4] },
-        { code: 262, type: "short", values: [4] },
-      ],
-    });
-  }
-  return { kind: "part", data: tiffFile(pages) };
+  if (!any) return { kind: "empty" };
+  const { look, whole } = await meaningTags(first.image, photometric);
+  const place = first.placement.tagsFrom(left, top);
+  return {
+    kind: "part",
+    data: tiffFile(pyramid.allPages([...look, ...whole, ...place], look)),
+  };
 }
 
 /** The name of a clipped raster: `dem.tif` becomes `dem.clipped.tif`. */

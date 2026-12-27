@@ -3,7 +3,7 @@ import { type RasterClip, RasterClipError, type RasterClipProblem } from "./rast
 import type { RasterClipRequest } from "./raster-clip.worker";
 import { runWorkerJob, type WorkerJobOptions } from "./worker-job";
 
-/** Clips a remote GeoTIFF to an area. */
+/** Clips remote GeoTIFFs to an area, as one file. */
 export function runRasterClip(
   request: RasterClipRequest,
   options?: WorkerJobOptions,

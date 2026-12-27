@@ -58,8 +58,9 @@ function item(
 async function serveApi(
   page: Page,
   searches: string[],
-  assets: Record<string, unknown> = {},
+  assets: Record<string, unknown> | ((result: number) => Record<string, unknown>) = {},
 ): Promise<void> {
+  const assetsOf = typeof assets === "function" ? assets : () => assets;
   await page.route("https://api.stac.test/**", async (route) => {
     const request = route.request();
     const url = request.url();
@@ -78,8 +79,8 @@ async function serveApi(
       return json({
         type: "FeatureCollection",
         features: [
-          item(`${collection}-1`, collection, assets),
-          item(`${collection}-2`, collection, assets),
+          item(`${collection}-1`, collection, assetsOf(1)),
+          item(`${collection}-2`, collection, assetsOf(2)),
         ],
         numberMatched: 2,
         links: [],
@@ -1169,32 +1170,36 @@ test("a point filter downloads only the wanted points of a COPC file", async ({ 
   expect(saved.readDoubleLE(195)).toBeCloseTo(51, 5);
 });
 
-test("a raster download can be clipped to the search area", async ({ page }) => {
-  // One degree of 100 pixels a side, from 5 east and 52 north, numbered by row.
+/** One degree of 100 pixels a side from `west` and 52 north, each holding its row number. */
+async function rasterFile(west: number, pixelSize = 0.01): Promise<Buffer> {
   const pixels = new Uint8Array(TILE * TILE);
   for (let row = 0; row < 100; row++) pixels.fill(row, row * TILE, row * TILE + 100);
-  const file = Buffer.from(
-    tiffFile([
-      {
-        width: 100,
-        height: 100,
-        samples: 1,
-        bits: 8,
-        format: 1,
-        predictor: 2,
-        tiles: [await deflate(predict(pixels, 1))],
-        tags: [
-          { code: 262, type: "short", values: [1] },
-          { code: 33550, type: "double", values: [0.01, 0.01, 0] },
-          { code: 33922, type: "double", values: [0, 0, 0, 5, 52, 0] },
-          { code: 34735, type: "short", values: [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] },
-        ],
-      },
-    ]),
-  );
+  const file = tiffFile([
+    {
+      width: 100,
+      height: 100,
+      samples: 1,
+      bits: 8,
+      format: 1,
+      predictor: 2,
+      tiles: [await deflate(predict(pixels, 1))],
+      tags: [
+        { code: 262, type: "short", values: [1] },
+        { code: 33550, type: "double", values: [pixelSize, pixelSize, 0] },
+        { code: 33922, type: "double", values: [0, 0, 0, west, 52, 0] },
+        { code: 34735, type: "short", values: [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] },
+      ],
+    },
+  ]);
+  return Buffer.from(file);
+}
+
+/** Serves files by name from data.test, to range requests only. */
+async function serveRanges(page: Page, files: Record<string, Buffer>): Promise<void> {
   await page.route("https://data.test/**", (route) => {
+    const file = files[new URL(route.request().url()).pathname.slice(1)];
     const [, from, to] = /bytes=(\d+)-(\d+)/.exec(route.request().headers().range ?? "") ?? [];
-    if (!from) return route.fulfill({ status: 400, body: "whole file asked for" });
+    if (!file || !from) return route.fulfill({ status: 400, body: "whole file asked for" });
     const end = Math.min(Number(to), file.length - 1);
     return route.fulfill({
       status: 206,
@@ -1206,32 +1211,78 @@ test("a raster download can be clipped to the search area", async ({ page }) => 
       body: file.subarray(Number(from), end + 1),
     });
   });
-  await pickFolderInMemory(page);
-  await serveApi(page, [], {
-    dem: {
-      href: "https://data.test/dem.tif",
-      type: "image/tiff; application=geotiff; profile=cloud-optimized",
-    },
-  });
+}
+
+const RASTER_TYPE = "image/tiff; application=geotiff; profile=cloud-optimized";
+
+/** Searches a box, and ticks the results named. */
+async function searchBox(page: Page, bbox: string, select: string): Promise<void> {
   await waitForMap(page);
   await connect(page, API);
   await page.getByLabel("Limit search to the current map extent").uncheck();
-  await page.getByLabel("Bounding box (west, south, east, north)").fill("5.2,51.3,5.6,51.8");
+  await page.getByLabel("Bounding box (west, south, east, north)").fill(bbox);
   await page.getByRole("button", { name: "Search items" }).click();
-  await page.getByRole("checkbox", { name: "Select sentinel-2-1" }).check();
-  await expect(page.getByText("Point filter", { exact: true })).toBeHidden();
-  await page.getByRole("checkbox", { name: "Clip to the search area" }).check();
-  await page.getByRole("button", { name: "Download to folder…" }).click();
-  await expect(page.getByText(/Downloaded 1 file/)).toBeVisible();
+  await page.getByRole("checkbox", { name: select }).check();
+}
 
+/** The width and height of each saved file: the first two tags. */
+const savedSizes = async (page: Page): Promise<Record<string, number[]>> => {
   const files = await page.evaluate(
     () => (window as unknown as { __downloaded: Record<string, number[]> }).__downloaded,
   );
-  expect(Object.keys(files)).toEqual(["dem.clipped.tif"]);
-  const saved = Buffer.from(files["dem.clipped.tif"]);
-  // The first two tags are the width and the height.
-  expect([saved.readUInt32LE(18), saved.readUInt32LE(30)]).toEqual([40, 50]);
+  return Object.fromEntries(
+    Object.entries(files).map(([name, bytes]) => {
+      const file = Buffer.from(bytes);
+      return [name, [file.readUInt32LE(18), file.readUInt32LE(30)]];
+    }),
+  );
+};
+
+test("a raster download can be clipped to the search area", async ({ page }) => {
+  await serveRanges(page, { "dem.tif": await rasterFile(5) });
+  await pickFolderInMemory(page);
+  await serveApi(page, [], { dem: { href: "https://data.test/dem.tif", type: RASTER_TYPE } });
+  await searchBox(page, "5.2,51.3,5.6,51.8", "Select sentinel-2-1");
+  await expect(page.getByText("Point filter", { exact: true })).toBeHidden();
+  await page.getByRole("checkbox", { name: "Clip to the search area" }).check();
+  // One file has nothing to be merged with.
+  await expect(page.getByRole("checkbox", { name: "Merge into one file" })).toBeHidden();
+  await page.getByRole("button", { name: "Download to folder…" }).click();
+  await expect(page.getByText(/Downloaded 1 file/)).toBeVisible();
+  expect(await savedSizes(page)).toEqual({ "dem.clipped.tif": [40, 50] });
 });
+
+for (const [what, pixelSize, expected] of [
+  ["merges into one file", 0.01, { "sentinel-2.merged.tif": [100, 50] }],
+  [
+    "stays apart when the pixels differ",
+    0.02,
+    { "1.clipped.tif": [50, 50], "2.clipped.tif": [25, 25] },
+  ],
+] as const) {
+  test(`a clip across two rasters ${what}`, async ({ page }) => {
+    await serveRanges(page, {
+      "1.tif": await rasterFile(5),
+      "2.tif": await rasterFile(6, pixelSize),
+    });
+    await pickFolderInMemory(page);
+    await serveApi(page, [], (result) => ({
+      dem: { href: `https://data.test/${result}.tif`, type: RASTER_TYPE },
+    }));
+    await searchBox(page, "5.5,51.3,6.5,51.8", "Select all");
+    const merge = page.getByRole("checkbox", { name: "Merge into one file" });
+    await expect(merge).toBeHidden();
+    await page.getByRole("checkbox", { name: "Clip to the search area" }).check();
+    await merge.check();
+    await page.getByRole("button", { name: "Download to folder…" }).click();
+    const files = Object.keys(expected).length;
+    await expect(page.getByText(new RegExp(`Downloaded ${files} file`))).toBeVisible();
+    await expect(page.getByText(/so they were saved separately/)).toBeVisible({
+      visible: files > 1,
+    });
+    expect(await savedSizes(page)).toEqual(expected);
+  });
+}
 
 test("a search with no results shows no selection bar", async ({ page }) => {
   await serveApi(page, []);

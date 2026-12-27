@@ -57,7 +57,7 @@ function baseName(href: string): string {
 const WINDOWS_DEVICE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i;
 
 /** A name with path separators, reserved characters and Windows device names made safe. */
-function safeName(name: string): string {
+export function safeName(name: string): string {
   const safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/^\.+/, "");
   return WINDOWS_DEVICE.test(safe) ? `_${safe}` : safe;
 }
