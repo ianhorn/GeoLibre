@@ -16,6 +16,7 @@ import {
 import initEncoder, * as encoder from "./point-cloud-annotation/laz-encoder/laz_encoder.js";
 import encoderWasm from "./point-cloud-annotation/laz-encoder/laz_encoder_bg.wasm?url";
 import { rangeReader } from "./range-reader";
+import type { WorkerReply } from "./worker-job";
 
 const worker = self as unknown as DedicatedWorkerGlobalScope;
 
@@ -24,18 +25,14 @@ export interface CopcSubsetWorkerRequest extends CopcSubsetRequest {
   url: string;
 }
 
-/** What it posts back: any number of progress messages, then one result. */
-export type CopcSubsetWorkerResponse =
-  | { type: "progress"; done: number; total: number }
-  | { type: "done"; subset: CopcSubset }
-  | { type: "failed"; message: string; problem?: CopcSubsetProblem };
+type Reply = WorkerReply<CopcSubset, CopcSubsetProblem>;
 
 /** Milliseconds between progress messages. */
 const PROGRESS_MS = 100;
 
 worker.addEventListener("message", async (event: MessageEvent<CopcSubsetWorkerRequest>) => {
   const { url, filter, clip } = event.data;
-  const post = (message: CopcSubsetWorkerResponse, transfer: Transferable[] = []): void =>
+  const post = (message: Reply, transfer: Transferable[] = []): void =>
     worker.postMessage(message, transfer);
   try {
     const [lazPerf] = await Promise.all([
@@ -58,7 +55,7 @@ worker.addEventListener("message", async (event: MessageEvent<CopcSubsetWorkerRe
         },
       },
     );
-    post({ type: "done", subset }, subset.data ? [subset.data.buffer as ArrayBuffer] : []);
+    post({ type: "done", result: subset }, subset.data ? [subset.data.buffer as ArrayBuffer] : []);
   } catch (error) {
     post({
       type: "failed",

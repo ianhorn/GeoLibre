@@ -13,8 +13,8 @@
  * (UTM, state plane, geographic), per-band scale/offset, and a formula for an index. The pixel
  * math is pure and covered by `tests/stac-render.test.ts`.
  */
-import { withGeoKeysDatumShift } from "@geolibre/core";
 import type { GeoTIFF, GeoTIFFImage } from "geotiff";
+import { geoKeysProjection } from "./geokeys-projection";
 import { addProtocol, type RequestParameters } from "maplibre-gl";
 import proj4 from "proj4";
 import { compileFormula, formulaNames, isValidFormula } from "./stac-bands";
@@ -494,21 +494,6 @@ interface BandDataset {
 const bandCache = new Map<string, Promise<BandDataset>>();
 const BAND_CACHE_MAX = 128;
 
-/** The proj4 definition of a file's CRS from its geokeys, or null when it cannot be resolved. */
-async function projectionOf(geoKeys: Record<string, unknown> | undefined): Promise<string | null> {
-  if (!geoKeys) return null;
-  try {
-    const { toProj4 } = await import("geotiff-geokeys-to-proj4");
-    const resolved = toProj4(geoKeys as never);
-    if (!resolved?.proj4) return null;
-    // The `+axis=` directive makes proj4 swap easting/northing on some CRSs, which would
-    // transpose the pixel lookup. The datum shift matches the one the raster layers apply.
-    return withGeoKeysDatumShift(resolved.proj4.replace(/\+axis=\w+\s*/g, ""), geoKeys);
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Whether an IFD holds imagery. A transparency mask (and an overview of one) is a page of its own
  * in a COG, flagged in NewSubfileType, with the same width as the image it masks; read as a band
@@ -540,7 +525,7 @@ function openBand(url: string): Promise<BandDataset> {
     if (!full) throw new Error("This file has no image to read.");
     const [resX, resY] = full.getResolution();
     const [originX, originY] = full.getOrigin();
-    const crs = await projectionOf(full.getGeoKeys() ?? undefined);
+    const crs = await geoKeysProjection(full.getGeoKeys() ?? undefined);
     if (!crs) throw new Error("This file's projection could not be read.");
     return {
       tiff,

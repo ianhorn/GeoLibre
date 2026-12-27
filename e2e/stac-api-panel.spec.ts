@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { deflate, predict, TILE, tiffFile } from "../packages/plugins/src/plugins/tiled-tiff";
 import { expect, test, type Page } from "./test";
 import { bindMapLibreMap, waitForMap, waitForMapLoaded } from "./helpers";
 
@@ -1054,25 +1055,8 @@ test("ticked results download into a chosen folder under distinct names", async 
   expect(files["scene-b_shape.geojson"]).toContain("scene-b/shape.geojson");
 });
 
-test("a point filter downloads only the wanted points of a COPC file", async ({ page }) => {
-  // One class 2 point in the search box, one outside it, and one of another class.
-  const file = await readFile("e2e/fixtures/three-points.copc.laz");
-  const ranges: string[] = [];
-  await page.route("https://data.test/**", (route) => {
-    const range = route.request().headers().range ?? "";
-    ranges.push(range);
-    const [, from, to] = /bytes=(\d+)-(\d+)/.exec(range) ?? [];
-    if (!from) return route.fulfill({ status: 400, body: "whole file asked for" });
-    const end = Math.min(Number(to), file.length - 1);
-    return route.fulfill({
-      status: 206,
-      headers: {
-        "access-control-allow-origin": "*",
-        "content-range": `bytes ${from}-${end}/${file.length}`,
-      },
-      body: file.subarray(Number(from), end + 1),
-    });
-  });
+/** Makes the folder picker give a folder in memory, whose files are `window.__downloaded`. */
+async function pickFolderInMemory(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const files: Record<string, number[]> = {};
     Object.assign(window, {
@@ -1100,6 +1084,28 @@ test("a point filter downloads only the wanted points of a COPC file", async ({ 
       }),
     });
   });
+}
+
+test("a point filter downloads only the wanted points of a COPC file", async ({ page }) => {
+  // One class 2 point in the search box, one outside it, and one of another class.
+  const file = await readFile("e2e/fixtures/three-points.copc.laz");
+  const ranges: string[] = [];
+  await page.route("https://data.test/**", (route) => {
+    const range = route.request().headers().range ?? "";
+    ranges.push(range);
+    const [, from, to] = /bytes=(\d+)-(\d+)/.exec(range) ?? [];
+    if (!from) return route.fulfill({ status: 400, body: "whole file asked for" });
+    const end = Math.min(Number(to), file.length - 1);
+    return route.fulfill({
+      status: 206,
+      headers: {
+        "access-control-allow-origin": "*",
+        "content-range": `bytes ${from}-${end}/${file.length}`,
+      },
+      body: file.subarray(Number(from), end + 1),
+    });
+  });
+  await pickFolderInMemory(page);
   await serveApi(page, [], {
     cloud: { href: "https://data.test/tile.copc.laz", type: "application/vnd.laszip+copc" },
     notes: { href: "https://data.test/notes.txt", type: "text/plain" },
@@ -1161,6 +1167,70 @@ test("a point filter downloads only the wanted points of a COPC file", async ({ 
   // The one point's coordinates, which the header repeats as its bounds.
   expect(saved.readDoubleLE(179)).toBeCloseTo(5, 5);
   expect(saved.readDoubleLE(195)).toBeCloseTo(51, 5);
+});
+
+test("a raster download can be clipped to the search area", async ({ page }) => {
+  // One degree of 100 pixels a side, from 5 east and 52 north, numbered by row.
+  const pixels = new Uint8Array(TILE * TILE);
+  for (let row = 0; row < 100; row++) pixels.fill(row, row * TILE, row * TILE + 100);
+  const file = Buffer.from(
+    tiffFile([
+      {
+        width: 100,
+        height: 100,
+        samples: 1,
+        bits: 8,
+        format: 1,
+        predictor: 2,
+        tiles: [await deflate(predict(pixels, 1))],
+        tags: [
+          { code: 262, type: "short", values: [1] },
+          { code: 33550, type: "double", values: [0.01, 0.01, 0] },
+          { code: 33922, type: "double", values: [0, 0, 0, 5, 52, 0] },
+          { code: 34735, type: "short", values: [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] },
+        ],
+      },
+    ]),
+  );
+  await page.route("https://data.test/**", (route) => {
+    const [, from, to] = /bytes=(\d+)-(\d+)/.exec(route.request().headers().range ?? "") ?? [];
+    if (!from) return route.fulfill({ status: 400, body: "whole file asked for" });
+    const end = Math.min(Number(to), file.length - 1);
+    return route.fulfill({
+      status: 206,
+      headers: {
+        "access-control-allow-origin": "*",
+        "access-control-expose-headers": "content-range",
+        "content-range": `bytes ${from}-${end}/${file.length}`,
+      },
+      body: file.subarray(Number(from), end + 1),
+    });
+  });
+  await pickFolderInMemory(page);
+  await serveApi(page, [], {
+    dem: {
+      href: "https://data.test/dem.tif",
+      type: "image/tiff; application=geotiff; profile=cloud-optimized",
+    },
+  });
+  await waitForMap(page);
+  await connect(page, API);
+  await page.getByLabel("Limit search to the current map extent").uncheck();
+  await page.getByLabel("Bounding box (west, south, east, north)").fill("5.2,51.3,5.6,51.8");
+  await page.getByRole("button", { name: "Search items" }).click();
+  await page.getByRole("checkbox", { name: "Select sentinel-2-1" }).check();
+  await expect(page.getByText("Point filter", { exact: true })).toBeHidden();
+  await page.getByRole("checkbox", { name: "Clip to the search area" }).check();
+  await page.getByRole("button", { name: "Download to folder…" }).click();
+  await expect(page.getByText(/Downloaded 1 file/)).toBeVisible();
+
+  const files = await page.evaluate(
+    () => (window as unknown as { __downloaded: Record<string, number[]> }).__downloaded,
+  );
+  expect(Object.keys(files)).toEqual(["dem.clipped.tif"]);
+  const saved = Buffer.from(files["dem.clipped.tif"]);
+  // The first two tags are the width and the height.
+  expect([saved.readUInt32LE(18), saved.readUInt32LE(30)]).toEqual([40, 50]);
 });
 
 test("a search with no results shows no selection bar", async ({ page }) => {

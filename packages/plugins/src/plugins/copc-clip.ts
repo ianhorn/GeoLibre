@@ -1,5 +1,5 @@
 /**
- * Clipping a point cloud to a polygon, in the cloud's own coordinates.
+ * Clipping a point cloud or a raster to a polygon, in the file's own coordinates.
  *
  * The polygon is projected once rather than every point back to longitude and latitude, and most
  * octree nodes are settled whole, so only nodes the outline crosses are tested point by point.
@@ -48,6 +48,8 @@ export type BoxClip = "inside" | "outside" | ((x: number, y: number) => boolean)
 
 /** A clip area in the cloud's coordinates. */
 export interface ProjectedClip {
+  /** The area's extent. */
+  bounds: Box;
   /** What the clip does to points in `box`: keep all, keep none, or a test for each. */
   forBox(box: Box): BoxClip;
 }
@@ -104,7 +106,15 @@ export function projectClip(
       push([x, y]);
     }
   }
+  const bounds: Box = [Infinity, Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < edges.length; i += 2) {
+    bounds[0] = Math.min(bounds[0], edges[i]);
+    bounds[1] = Math.min(bounds[1], edges[i + 1]);
+    bounds[2] = Math.max(bounds[2], edges[i]);
+    bounds[3] = Math.max(bounds[3], edges[i + 1]);
+  }
   return {
+    bounds,
     forBox([minX, minY, maxX, maxY]) {
       // Edges level with the box and not wholly left of it: all a ray to the right can cross.
       const level: number[] = [];

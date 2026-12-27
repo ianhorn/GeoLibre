@@ -34,19 +34,12 @@ export interface PointFilterLabels {
   pointFilterExclude: string;
   pointFilterExcludeNames: Readonly<Record<Exclusion, string>>;
   pointFilterExcludeHints: Readonly<Record<Exclusion, string>>;
-  pointFilterClip: string;
-  pointFilterClipHint: string;
-  pointFilterClipUnavailable: string;
 }
 
 export interface PointFilterControls {
   element: HTMLElement;
   /** The rules as ticked. A list with everything ticked is no rule. */
   filter: () => PointFilter;
-  /** Whether to clip: ticked, and there is an area to clip to. */
-  clip: () => boolean;
-  /** Says whether the last search had an area to clip to. */
-  setClipAvailable: (available: boolean) => void;
 }
 
 /** Lists laid out across the panel: columns as far as there is room, or one row that wraps. */
@@ -164,18 +157,9 @@ export function buildPointFilterControls(
   const body = document.createElement("div");
   body.style.cssText = "display:flex;flex-direction:column;gap:8px;padding-block:6px;";
 
-  const clipRow = document.createElement("label");
-  clipRow.style.cssText = "display:flex;gap:5px;align-items:center;cursor:pointer;";
-  const clipBox = document.createElement("input");
-  clipBox.type = "checkbox";
-  const clipText = document.createElement("span");
-  clipText.textContent = labels.pointFilterClip;
-  clipRow.append(clipBox, clipText);
-
   // The summary says when a filter is set, so one left on is not a surprise with the list closed.
   const update = (): void => {
-    summary.textContent =
-      isFiltering(filter()) || clip() ? labels.pointFilterActive : labels.pointFilter;
+    summary.textContent = isFiltering(filter()) ? labels.pointFilterActive : labels.pointFilter;
   };
   const classes = checkList(
     labels.pointFilterClasses,
@@ -239,16 +223,8 @@ export function buildPointFilterControls(
       ...(exclude.length ? { exclude } : {}),
     };
   };
-  const clip = (): boolean => clipBox.checked && !clipBox.disabled;
-  const setClipAvailable = (available: boolean): void => {
-    clipBox.disabled = !available;
-    clipRow.style.opacity = available ? "1" : "0.5";
-    clipRow.title = available ? labels.pointFilterClipHint : labels.pointFilterClipUnavailable;
-    update();
-  };
-  clipBox.addEventListener("change", update);
-  setClipAvailable(false);
-  body.append(classes.element, options, returnList.element, countList.element, exclusions, clipRow);
+  update();
+  body.append(classes.element, options, returnList.element, countList.element, exclusions);
   element.append(summary, body);
-  return { element, filter, clip, setClipAvailable };
+  return { element, filter };
 }

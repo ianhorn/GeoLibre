@@ -104,6 +104,8 @@ import { runCopcSubset } from "./copc-subset-client";
 import { ASPRS_CLASSES } from "./point-cloud-annotation/classes";
 import { filteredFileName, isFiltering, keepsNothing } from "./point-filter";
 import { buildPointFilterControls, type PointFilterLabels } from "./stac-point-filter-controls";
+import { clippedRasterName, RasterClipError } from "./raster-clip";
+import { runRasterClip } from "./raster-clip-client";
 import { buildVpc, hasCredential } from "./vpc-file";
 import { mapWithLimit, TILE_SIGNING_CONCURRENCY } from "./lidar-tiles";
 import { RASTER_MOSAIC_METADATA_KEY, rasterMosaicFile } from "./raster-mosaic-manifest";
@@ -333,6 +335,13 @@ export interface StacLabels extends PointFilterLabels {
   downloadDone: (count: number, folder: string) => string;
   downloadCancelled: (count: number) => string;
   cancelDownload: string;
+  downloadClip: string;
+  downloadClipHint: string;
+  downloadClipUnavailable: string;
+  clipRasterNoCrs: string;
+  clipRasterTooLarge: string;
+  clipRasterUnsupported: string;
+  clipEmpty: (count: number, names: string) => string;
   pointFilterNothing: string;
   pointFilterKept: (count: number) => string;
   pointFilterEmpty: (count: number, names: string) => string;
@@ -567,11 +576,16 @@ let labels: StacLabels = {
     noise: "Points classed as low noise (7) or high noise (18)",
     isolated: "Stray points: 5 or fewer within the 12 m cube around them, themselves included",
   },
-  pointFilterClip: "Clip to the search area",
-  pointFilterClipHint:
-    "Keep only points inside the area of the last search. Only the parts of each file that overlap it are fetched",
-  pointFilterClipUnavailable:
+  downloadClip: "Clip to the search area",
+  downloadClipHint:
+    "Save only what is inside the area of the last search. Works for GeoTIFF rasters and COPC point clouds, and fetches only the parts of each file it needs",
+  downloadClipUnavailable:
     "The last search had no area to clip to. Search within the map extent, a box or a polygon",
+  clipRasterNoCrs: "its position or coordinate system could not be read, so it cannot be clipped",
+  clipRasterTooLarge: "the part to keep is too large to clip at once; search a smaller area",
+  clipRasterUnsupported: "this kind of raster cannot be clipped",
+  clipEmpty: (count, names) =>
+    `${count} ${count === 1 ? "file has" : "files have"} nothing inside the search area and ${count === 1 ? "was" : "were"} not saved: ${names}.`,
   pointFilterNothing:
     "The point filter keeps nothing. Tick at least one class, and returns that can occur together.",
   pointFilterKept: (count) => `${count.toLocaleString("en-US")} points kept.`,
@@ -751,6 +765,20 @@ function field(label: string, type = "text"): { wrap: HTMLElement; input: HTMLIn
   input.style.cssText = style.input;
   wrap.append(caption, input);
   return { wrap, input };
+}
+
+/** Most rasters clipped at once. */
+const MAX_PARALLEL_CLIPS = 3;
+
+/** A raster clip failure in the user's language. */
+function rasterClipProblem(error: unknown): unknown {
+  if (!(error instanceof RasterClipError)) return error;
+  const message = {
+    "no-crs": labels.clipRasterNoCrs,
+    "too-large": labels.clipRasterTooLarge,
+    unsupported: labels.clipRasterUnsupported,
+  }[error.problem];
+  return new Error(message, { cause: error });
 }
 
 /** What to say about a file the point filter could not be applied to. */
@@ -2357,7 +2385,11 @@ function buildPanel(container: HTMLElement): () => void {
   bulkDownloadButton.style.cssText = style.button;
   // Below the bar, not in it: open, it is taller than the pane the bar stays pinned to.
   const pointFilter = buildPointFilterControls(labels, style);
-  downloadRow.append(bulkDownloadSelect, parallelWrap, bulkDownloadButton);
+  const clipRow = el("label");
+  const clipBox = el("input");
+  clipBox.type = "checkbox";
+  clipRow.append(clipBox, el("span", labels.downloadClip));
+  downloadRow.append(bulkDownloadSelect, clipRow, parallelWrap, bulkDownloadButton);
   const progressRow = el("div");
   progressRow.style.cssText = `${style.row}align-items:center;display:none;`;
   const progressText = el("span");
@@ -2405,17 +2437,26 @@ function buildPanel(container: HTMLElement): () => void {
     if (counts.has(previous)) select.value = previous;
   };
 
-  /** Whether a ticked result's chosen asset is a COPC file, the only kind the filter applies to. */
-  const canFilterPoints = (): boolean =>
+  /** Whether a ticked result's chosen asset is one that can be fetched and meets `test`. */
+  const someChosenAsset = (test: (asset: StacAsset) => boolean): boolean =>
     checkedItems().some((item) => {
       const asset = item.assets?.[bulkDownloadSelect.value];
-      return Boolean(asset) && isDownloadableHref(asset?.href) && isCopcAsset(asset as StacAsset);
+      return asset !== undefined && isDownloadableHref(asset.href) && test(asset);
     });
+  /** The point filter is for COPC files alone. */
+  const canFilterPoints = (): boolean => someChosenAsset(isCopcAsset);
+  const isGeoTiff = (asset: StacAsset): boolean => assetFormat(asset) === "cog";
+  const canClip = (): boolean => someChosenAsset((asset) => isCopcAsset(asset) || isGeoTiff(asset));
 
-  /** Offers the point filter only where it does something. */
-  const updatePointFilter = (): void => {
+  /** Offers the point filter and the clip only where they do something. */
+  const updateSubsetControls = (): void => {
     pointFilter.element.style.display = canFilterPoints() ? "" : "none";
-    pointFilter.setClipAvailable(Boolean(resultsArea));
+    const available = Boolean(resultsArea);
+    clipBox.disabled = !available;
+    clipRow.style.cssText =
+      `flex:1 1 100%;gap:5px;align-items:center;cursor:pointer;display:${canClip() ? "flex" : "none"};` +
+      `opacity:${available ? 1 : 0.5};`;
+    clipRow.title = available ? labels.downloadClipHint : labels.downloadClipUnavailable;
   };
 
   /** Brings the selection bar into step with what is ticked. */
@@ -2438,7 +2479,7 @@ function buildPanel(container: HTMLElement): () => void {
     bulkDownloadButton.title = supported ? "" : labels.downloadUnsupported;
     setDisabled(bulkDownloadButton, bulkBusy || !supported || !bulkDownloadSelect.value);
     bulkAddSelect.disabled = bulkBusy;
-    updatePointFilter();
+    updateSubsetControls();
     updateMosaicMenu();
   };
 
@@ -2501,7 +2542,7 @@ function buildPanel(container: HTMLElement): () => void {
 
   bulkDownloadSelect.addEventListener("change", () => {
     setDisabled(bulkDownloadButton, bulkBusy || !canDownloadToFolder(appRef));
-    updatePointFilter();
+    updateSubsetControls();
   });
   bulkDownloadButton.addEventListener("click", async () => {
     const key = bulkDownloadSelect.value;
@@ -2519,8 +2560,10 @@ function buildPanel(container: HTMLElement): () => void {
     }
     // Read now for the same reason. A filter set earlier does not touch assets it is not shown for.
     const filter = canFilterPoints() ? pointFilter.filter() : {};
-    const clip = canFilterPoints() && pointFilter.clip() ? resultsArea : undefined;
-    const subsetting = isFiltering(filter) || Boolean(clip);
+    const clip = canClip() && clipBox.checked ? resultsArea : undefined;
+    const subsettingPoints = canFilterPoints() && (isFiltering(filter) || Boolean(clip));
+    /** Files the clip left nothing of. */
+    const missed: string[] = [];
     if (keepsNothing(filter)) {
       setStatus(labels.pointFilterNothing, true);
       return;
@@ -2545,7 +2588,19 @@ function buildPanel(container: HTMLElement): () => void {
         async (job, onProgress, signal) => {
           // Signed as each file starts, so a token cannot expire while the file waits its turn.
           const url = await readableHref(using, job.item, job.href, signal);
-          if (!subsetting) {
+          if (clip && isGeoTiff(job.item.assets?.[key] ?? { href: job.href })) {
+            const part = await runRasterClip({ url, area: clip }, { onProgress, signal }).catch(
+              (error: unknown) => {
+                throw rasterClipProblem(error);
+              },
+            );
+            if (part.kind === "empty") missed.push(job.fileName);
+            else if (part.kind === "part") {
+              await folder.write(clippedRasterName(job.fileName), part.data);
+            } else await folder.save(url, job.fileName, onProgress, signal);
+            return;
+          }
+          if (!subsettingPoints) {
             await folder.save(url, job.fileName, onProgress, signal);
             return;
           }
@@ -2564,8 +2619,14 @@ function buildPanel(container: HTMLElement): () => void {
           kept += subset.kept;
         },
         {
-          // A filtered cloud is held in memory until it is saved, so those go one at a time.
-          parallel: subsetting ? 1 : clampParallelDownloads(Number(parallelInput.value)),
+          // What is made here is held in memory until it is saved: points one file at a time, and
+          // rasters, which take less, a few.
+          parallel: subsettingPoints
+            ? 1
+            : Math.min(
+                clip ? MAX_PARALLEL_CLIPS : MAX_PARALLEL_DOWNLOADS,
+                clampParallelDownloads(Number(parallelInput.value)),
+              ),
           signal: abort.signal,
           onProgress: ({ done, total, percent }) => {
             progressText.textContent = labels.downloadProgress(done, total, percent);
@@ -2573,13 +2634,14 @@ function buildPanel(container: HTMLElement): () => void {
         },
       );
       if (disposed) return;
-      const saved = outcome.completed.length - empty.length;
+      const saved = outcome.completed.length - empty.length - missed.length;
       const notes = [
         outcome.cancelled
           ? labels.downloadCancelled(saved)
           : labels.downloadDone(saved, folder.label),
         kept ? labels.pointFilterKept(kept) : "",
         empty.length ? labels.pointFilterEmpty(empty.length, nameList(empty)) : "",
+        missed.length ? labels.clipEmpty(missed.length, nameList(missed)) : "",
         invalidReturns ? labels.pointFilterInvalidReturns(invalidReturns) : "",
         isolated ? labels.pointFilterIsolated(isolated) : "",
         missing.length ? labels.bulkSkipped(missing.length) : "",
