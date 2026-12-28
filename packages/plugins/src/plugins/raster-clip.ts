@@ -42,7 +42,7 @@ export type RasterClip =
 export interface RasterClipOptions {
   /** Pixel bytes handled so far, and how many there are to handle. */
   onProgress?: (done: number, total: number) => void;
-  /** Overrides {@link MAX_CLIP_BYTES} (tests). */
+  /** The most bytes the file may take, when that is less than {@link MAX_CLIP_BYTES}. */
   maxBytes?: number;
 }
 
@@ -454,7 +454,10 @@ export async function clipRasters(
   });
   const rowBytes = width * samples * float.BYTES_PER_ELEMENT;
   const step = TILE * Math.max(1, Math.floor(READ_BYTES / (rowBytes * TILE)));
-  const maxBytes = options.maxBytes ?? MAX_CLIP_BYTES;
+  const maxBytes = Math.min(options.maxBytes ?? MAX_CLIP_BYTES, MAX_CLIP_BYTES);
+  const checkSize = (bytes: number): void => {
+    if (bytes > maxBytes) throw new RasterClipError("too-large", "The part to keep is too large.");
+  };
   let any = false;
   options.onProgress?.(0, height * rowBytes);
   for (let y = top; y < bottom; y += step) {
@@ -469,18 +472,15 @@ export async function clipRasters(
     // One after another, so that the first file with a value is the one that has the say.
     for (const piece of pieces) if (await paint(rows, piece, clip)) any = true;
     await pyramid.push(rows.pixels, rows.valid);
-    if (pyramid.size > maxBytes) {
-      throw new RasterClipError("too-large", "The part to keep is too large to hold in memory.");
-    }
+    checkSize(pyramid.size);
     options.onProgress?.((end - top) * rowBytes, height * rowBytes);
   }
   if (!any) return { kind: "empty" };
   const { look, whole } = await meaningTags(first.image, photometric);
   const place = first.placement.tagsFrom(left, top);
-  return {
-    kind: "part",
-    data: tiffFile(pyramid.allPages([...look, ...whole, ...place], look)),
-  };
+  const data = tiffFile(pyramid.allPages([...look, ...whole, ...place], look));
+  checkSize(data.length); // the directories come on top of the pixels
+  return { kind: "part", data };
 }
 
 /** The name of a clipped raster: `dem.tif` becomes `dem.clipped.tif`. */

@@ -2631,7 +2631,7 @@ function buildPanel(container: HTMLElement): () => void {
         const url = await readableHref(using, job.item, job.href, signal);
         if (clip && isGeoTiff(job.item.assets?.[key] ?? { href: job.href })) {
           const part = await runRasterClip(
-            { urls: [url], area: clip },
+            { urls: [url], area: clip, maxBytes: folder.maxWriteBytes },
             { onProgress, signal },
           ).catch((error: unknown) => {
             throw rasterClipProblem(error);
@@ -2656,6 +2656,9 @@ function buildPanel(container: HTMLElement): () => void {
         if (!subset.data) {
           empty.push(job.fileName);
           return;
+        }
+        if (subset.data.length > (folder.maxWriteBytes ?? Infinity)) {
+          throw new Error(labels.pointFilterTooLarge);
         }
         await folder.write(filteredFileName(job.fileName, isFiltering(filter)), subset.data);
         kept += subset.kept;
@@ -2687,14 +2690,15 @@ function buildPanel(container: HTMLElement): () => void {
             const urls = await Promise.all(
               rasters.map(({ item, href }) => readableHref(using, item, href, signal)),
             );
-            const result = await runRasterClip({ urls, area: clip }, { onProgress, signal }).catch(
-              (error: unknown) => {
-                if (!(error instanceof RasterClipError && error.problem === "mismatch")) {
-                  throw rasterClipProblem(error);
-                }
-                notMerged = true;
-              },
-            );
+            const result = await runRasterClip(
+              { urls, area: clip, maxBytes: folder.maxWriteBytes },
+              { onProgress, signal },
+            ).catch((error: unknown) => {
+              if (!(error instanceof RasterClipError && error.problem === "mismatch")) {
+                throw rasterClipProblem(error);
+              }
+              notMerged = true;
+            });
             if (result?.kind === "part") await folder.write(merged.fileName, result.data);
             else if (result) missed.push(merged.fileName);
           },

@@ -274,6 +274,14 @@ test("says why a file cannot be clipped", async () => {
     problem: "no-crs",
   });
   await assert.rejects(clip(await flat(), box, { maxBytes: 10 }), { problem: "too-large" });
+  // The limit is on the whole file, to the byte.
+  const whole = await clip(await flat(), box);
+  assert.ok(whole.kind === "part");
+  const { length } = whole.data;
+  assert.equal((await clip(await flat(), box, { maxBytes: length })).kind, "part");
+  await assert.rejects(clip(await flat(), box, { maxBytes: length - 1 }), {
+    problem: "too-large",
+  });
   assert.equal(clippedRasterName("dem.TIFF"), "dem.clipped.tif");
 });
 
@@ -392,4 +400,21 @@ test("overviews average measurements, skipping gaps, and pick among codes", asyn
     }
     assert.deepEqual(sizes, [1096, 548, 274]);
   }
+});
+
+test("a file that grows past the limit is given up on, not finished", async () => {
+  // Large enough to be read in three goes.
+  const side = 3000;
+  const pixels = new Float64Array(side * side);
+  for (let i = 0, seed = 1; i < pixels.length; i++) {
+    seed = (seed * 48271) % 2147483647;
+    pixels[i] = seed / 7;
+  }
+  const area = clipAreaOf([10.001, 49.001, 10.999, 49.999], undefined);
+  assert.ok(area);
+  const seen: number[] = [];
+  const tiff = await open(await rasterOf(pixels, side, 1, degrees(side)));
+  const options = { maxBytes: 1_000_000, onProgress: (done: number) => seen.push(done) };
+  await assert.rejects(clipRasters([tiff], area, options), { problem: "too-large" });
+  assert.ok((seen.at(-1) ?? 0) < pixels.byteLength / 2, `stopped at ${seen.at(-1)}`);
 });

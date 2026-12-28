@@ -16,6 +16,8 @@ export interface RasterClipRequest {
   /** One file, or several to merge. */
   urls: string[];
   area: ClipArea;
+  /** The most bytes the file may take. */
+  maxBytes?: number;
 }
 
 /** Read this much at a time. */
@@ -24,7 +26,7 @@ const BLOCKS: BlockedSourceOptions = { blockSize: 256 * 1024 };
 const CACHED_BLOCKS = 256;
 
 worker.addEventListener("message", async (event: MessageEvent<RasterClipRequest>) => {
-  const { urls, area } = event.data;
+  const { urls, area, maxBytes } = event.data;
   const post = (
     message: WorkerReply<RasterClip, RasterClipProblem>,
     transfer: Transferable[] = [],
@@ -33,6 +35,7 @@ worker.addEventListener("message", async (event: MessageEvent<RasterClipRequest>
     const blocks = { ...BLOCKS, cacheSize: Math.max(16, Math.floor(CACHED_BLOCKS / urls.length)) };
     const tiffs = await Promise.all(urls.map((url) => fromUrl(url, blocks as RemoteSourceOptions)));
     const result = await clipRasters(tiffs, area, {
+      maxBytes,
       onProgress: (done, total) => post({ type: "progress", done, total }),
     });
     post(

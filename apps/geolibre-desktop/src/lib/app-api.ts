@@ -114,6 +114,7 @@ import { addPluginVectorTileLayer } from "./plugin-vector-tile-layer";
 import {
   createRemoteDownload,
   createWriteFileToFolder,
+  MAX_WRITE_FILE_BYTES,
   type RemoteDownloadProgress,
 } from "./remote-download";
 import { requestSpaceborneLidarGranule } from "./spaceborne-lidar-handoff";
@@ -765,6 +766,7 @@ export function createAppAPI(
       ? () => invoke<GeoLibreDownloadFolder | null>("pick_download_folder")
       : undefined,
     writeFileToFolder: isDesktopRuntime() ? createWriteFileToFolder(invoke) : undefined,
+    maxWriteFileBytes: isDesktopRuntime() ? MAX_WRITE_FILE_BYTES : undefined,
     openSpaceborneLidarUrl: (url: string, fileName: string, headers?: Record<string, string>) =>
       requestSpaceborneLidarGranule({ url, fileName, ...(headers ? { headers } : {}) }),
     openSpaceborneLidarGranule: (data: ArrayBuffer, fileName: string) =>

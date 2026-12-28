@@ -1444,6 +1444,11 @@ export interface GeoLibreAppAPI {
     options?: { subfolder?: string; keepExisting?: boolean },
   ) => Promise<GeoLibreWriteFileResult>;
   /**
+   * The most bytes {@link writeFileToFolder} takes, so that a plugin can stop making a file
+   * that could not be saved. Left out when the host states no limit.
+   */
+  maxWriteFileBytes?: number;
+  /**
    * Resolve a fetchable URL for an asset shipped alongside an external
    * plugin's manifest (e.g. sample data bundled in the plugin folder). The
    * host resolves `relativePath` against the plugin's own directory.

@@ -104,11 +104,12 @@ const DESKTOP_ONLY_MEMBERS = new Set([
   "downloadRemoteFile",
   "pickDownloadFolder",
   "writeFileToFolder",
+  "maxWriteFileBytes",
   "pickVectorFilesWithSidecars",
   "readAllowedFile",
 ]);
 /** Members that are objects rather than functions. */
-const OBJECT_MEMBERS = new Set(["credentials"]);
+const OBJECT_MEMBERS = new Set(["credentials", "maxWriteFileBytes"]);
 
 interface HostCalls {
   activate: string[];

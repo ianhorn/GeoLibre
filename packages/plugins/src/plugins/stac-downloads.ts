@@ -231,6 +231,8 @@ export interface DownloadFolder {
   ): Promise<void>;
   /** Saves a file made here into the folder, never over a file already there. */
   write(fileName: string, data: Uint8Array): Promise<void>;
+  /** The most bytes {@link write} takes, if there is a limit. */
+  maxWriteBytes?: number;
 }
 
 /**
@@ -356,6 +358,7 @@ export async function pickDownloadTarget(
     if (!folder) return null;
     return {
       label: folder.path,
+      maxWriteBytes: app.maxWriteFileBytes,
       async save(url, fileName, onProgress, signal) {
         await native(url, {
           target: "folder",

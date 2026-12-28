@@ -10,6 +10,7 @@ import {
   type DownloadDirectoryHandle,
   type DownloadJob,
   type DownloadProgress,
+  pickDownloadTarget,
 } from "../packages/plugins/src/plugins/stac-downloads";
 
 const item = (id: string, href?: string): StacItem =>
@@ -252,4 +253,14 @@ test("a cross-origin download shorter than its length is still refused", async (
 test("a Windows device name is not used as a file name", () => {
   const { jobs: planned } = planDownloads([item("a", "https://x.test/dir/CON.tif")], "data");
   assert.equal(planned[0].fileName, "_CON.tif");
+});
+
+test("a desktop folder states the most its host can write, a browser folder no limit", async () => {
+  const host = {
+    pickDownloadFolder: async () => ({ id: "folder-1", path: "C:/out" }),
+    downloadRemoteFile: async () => null,
+    maxWriteFileBytes: 1234,
+  } as unknown as Parameters<typeof pickDownloadTarget>[0];
+  assert.equal((await pickDownloadTarget(host))?.maxWriteBytes, 1234);
+  assert.equal(browserDownloadFolder({} as never).maxWriteBytes, undefined);
 });
