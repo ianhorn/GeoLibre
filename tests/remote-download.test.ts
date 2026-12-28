@@ -6,6 +6,7 @@ import {
   MAX_WRITE_FILE_BYTES,
   normalizeBinaryData,
   type RemoteDownloadProgress,
+  WRITE_PIECE_BYTES,
 } from "../apps/geolibre-desktop/src/lib/remote-download";
 
 type Invoke = Parameters<typeof createRemoteDownload>[0];
@@ -162,6 +163,47 @@ describe("native write file to folder glue", () => {
       normalizeBinaryData(fakeBuffer),
       /writeFileToFolder data exceeds the 384 MiB limit/,
     );
+  });
+
+  it("sends a large file in pieces, in order, and stops at one that fails", async () => {
+    const pieces: { bytes: Uint8Array; headers: Record<string, string> }[] = [];
+    let failAt = Infinity;
+    const invoke = (async (
+      _cmd: string,
+      body: Uint8Array,
+      options: { headers: Record<string, string> },
+    ) => {
+      if (pieces.length === failAt) throw new Error("disk full");
+      pieces.push({ bytes: body, headers: options.headers });
+      return { path: `/picked/${pieces.length}`, size: 0 };
+    }) as unknown as Invoke;
+    const data = new Uint8Array(2 * WRITE_PIECE_BYTES + 5);
+    for (let i = 0; i < data.length; i += 4099) data[i] = i;
+    const write = createWriteFileToFolder(invoke);
+
+    assert.equal((await write("f", "a.tif", data, { keepExisting: true })).path, "/picked/3");
+    assert.ok(Buffer.concat(pieces.map(({ bytes }) => bytes)).equals(Buffer.from(data)));
+    assert.deepEqual(
+      pieces.map(({ headers }) => [headers["x-piece-offset"], headers["x-piece-last"]]),
+      [
+        ["0", undefined],
+        [String(WRITE_PIECE_BYTES), undefined],
+        [String(2 * WRITE_PIECE_BYTES), "1"],
+      ],
+    );
+    assert.equal(new Set(pieces.map(({ headers }) => headers["x-piece-id"])).size, 1);
+    assert.ok(pieces.every(({ headers }) => headers["x-keep-existing"] === "1"));
+
+    // Exactly one piece goes as a whole file.
+    pieces.length = 0;
+    await write("f", "a.tif", data.subarray(0, WRITE_PIECE_BYTES));
+    assert.equal(pieces.length, 1);
+    assert.equal(pieces[0].headers["x-piece-id"], undefined);
+
+    pieces.length = 0;
+    failAt = 1;
+    await assert.rejects(write("f", "a.tif", data), /disk full/);
+    assert.equal(pieces.length, 1);
   });
 
   it("sends the file as a raw body, with its folder and name as encoded headers", async () => {

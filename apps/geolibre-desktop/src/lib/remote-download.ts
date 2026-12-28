@@ -105,10 +105,16 @@ export function createRemoteDownload(
 }
 
 /**
- * Maximum payload size supported by writeFileToFolder (384 MiB). The whole file is in memory, once
- * here and once in the native process; a filtered LiDAR tile can reach a few hundred MB.
+ * Maximum payload size supported by writeFileToFolder (384 MiB). The whole file is in memory here;
+ * a filtered LiDAR tile can reach a few hundred MB.
  */
 export const MAX_WRITE_FILE_BYTES = 384 * 1024 * 1024;
+
+/**
+ * The most sent to the native side at once. The webview takes many times the size of a request in
+ * memory to send it, so one of a few hundred MB can use up a computer's memory.
+ */
+export const WRITE_PIECE_BYTES = 16 * 1024 * 1024;
 
 /** Refuses a payload over the limit, before anything copies it. */
 function checkWriteSize(size: number): void {
@@ -175,15 +181,29 @@ export function createWriteFileToFolder(
     }
     const bytes = await normalizeBinaryData(data);
     // Raw body, so the names travel as headers; percent-encoded, as headers carry only ASCII.
-    return invoke<GeoLibreWriteFileResult>("write_file_to_folder", bytes, {
-      headers: {
-        "x-folder-id": encodeURIComponent(folderId),
-        "x-file-name": encodeURIComponent(fileName),
-        ...(typeof options?.subfolder === "string"
-          ? { "x-subfolder": encodeURIComponent(options.subfolder) }
-          : {}),
-        ...(options?.keepExisting ? { "x-keep-existing": "1" } : {}),
-      },
-    });
+    const headers = {
+      "x-folder-id": encodeURIComponent(folderId),
+      "x-file-name": encodeURIComponent(fileName),
+      ...(typeof options?.subfolder === "string"
+        ? { "x-subfolder": encodeURIComponent(options.subfolder) }
+        : {}),
+      ...(options?.keepExisting ? { "x-keep-existing": "1" } : {}),
+    };
+    const send = (body: Uint8Array, more: Record<string, string> = {}) =>
+      invoke<GeoLibreWriteFileResult>("write_file_to_folder", body, {
+        headers: { ...headers, ...more },
+      });
+    if (bytes.length <= WRITE_PIECE_BYTES) return send(bytes);
+    // The native side keeps the pieces aside until the last, and drops them all if one fails.
+    const id = crypto.randomUUID();
+    for (let offset = 0; ; offset += WRITE_PIECE_BYTES) {
+      const last = offset + WRITE_PIECE_BYTES >= bytes.length;
+      const result = await send(bytes.subarray(offset, offset + WRITE_PIECE_BYTES), {
+        "x-piece-id": id,
+        "x-piece-offset": String(offset),
+        ...(last ? { "x-piece-last": "1" } : {}),
+      });
+      if (last) return result;
+    }
   };
 }
