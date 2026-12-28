@@ -119,6 +119,23 @@ pub(crate) struct RemoteDownloads {
     cached: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// Folders the user picked for multi-file downloads, by id.
     folders: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// Files arriving in pieces, by the id JavaScript gave each.
+    pieces: Arc<Mutex<HashMap<String, StagedFile>>>,
+}
+
+/// The pieces of a file so far, in a `.part` file next to where it will go.
+struct StagedFile {
+    // Closed before `part` removes it, which Windows requires: fields drop in order.
+    file: fs::File,
+    part: PartFile,
+    size: u64,
+}
+
+/// Which piece of a file a write carries.
+struct Piece {
+    id: String,
+    offset: u64,
+    last: bool,
 }
 
 impl RemoteDownloads {
@@ -1212,12 +1229,13 @@ fn body_bytes(body: &tauri::ipc::InvokeBody) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn write_file_to_folder_in_dir(
+/// Where a file called `file_name` goes in `folder`. With `keep_existing` the name is
+/// reserved by an empty file, returned as a guard that removes it unless the write is done.
+fn destination_in(
     folder: &Path,
     file_name: &str,
-    data: &[u8],
     keep_existing: bool,
-) -> Result<WriteFileResult, String> {
+) -> Result<(PathBuf, Option<PartFile>), String> {
     if !folder.is_dir() {
         return Err("The chosen folder does not exist or is no longer accessible.".to_string());
     }
@@ -1231,18 +1249,24 @@ fn write_file_to_folder_in_dir(
             return Err("Refusing to write: destination is a symlink.".into());
         }
     }
-    // The reserved name is an empty file, removed again if the write fails.
-    let mut reserved = None;
-    let destination = if keep_existing {
-        let path = reserve_unique_path(folder, &sanitized)?;
-        reserved = Some(PartFile {
-            path: path.clone(),
-            done: false,
-        });
-        path
-    } else {
-        destination
+    if !keep_existing {
+        return Ok((destination, None));
+    }
+    let path = reserve_unique_path(folder, &sanitized)?;
+    let reserved = PartFile {
+        path: path.clone(),
+        done: false,
     };
+    Ok((path, Some(reserved)))
+}
+
+fn write_file_to_folder_in_dir(
+    folder: &Path,
+    file_name: &str,
+    data: &[u8],
+    keep_existing: bool,
+) -> Result<WriteFileResult, String> {
+    let (destination, mut reserved) = destination_in(folder, file_name, keep_existing)?;
     let size = data.len() as u64;
     crate::fs_util::write_file_atomic(
         &destination,
@@ -1263,6 +1287,85 @@ fn write_file_to_folder_in_dir(
         path: destination.to_string_lossy().into_owned(),
         size,
     })
+}
+
+/// Add one piece to a file. The last piece moves the file to its name, atomically like
+/// [`write_file_to_folder_in_dir`]; until then the folder holds only a `.part` file. A piece
+/// that fails or is out of order drops the file, and with it what was written.
+fn write_piece_in_dir(
+    folder: &Path,
+    file_name: &str,
+    data: &[u8],
+    keep_existing: bool,
+    piece: &Piece,
+    pieces: &Mutex<HashMap<String, StagedFile>>,
+) -> Result<WriteFileResult, String> {
+    let lock = || {
+        pieces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    // Taken out while it is written, so an error on any path below removes it.
+    let known = lock().remove(&piece.id);
+    let mut staged = match known {
+        Some(staged) => staged,
+        None if piece.offset == 0 => {
+            if !folder.is_dir() {
+                return Err(
+                    "The chosen folder does not exist or is no longer accessible.".to_string(),
+                );
+            }
+            let (part, file) = create_unique_part_file(&folder.join(file_name), true)?;
+            StagedFile {
+                file,
+                part,
+                size: 0,
+            }
+        }
+        None => return Err("The start of this file is missing.".to_string()),
+    };
+    if staged.size != piece.offset {
+        return Err("The pieces of this file arrived out of order.".to_string());
+    }
+    if staged.size + data.len() as u64 > MAX_IPC_FILE_BYTES {
+        return Err("File payload exceeds the maximum IPC size limit.".to_string());
+    }
+    let failed = |error: std::io::Error| format!("Could not write file to folder: {error}");
+    staged.file.write_all(data).map_err(failed)?;
+    staged.size += data.len() as u64;
+    let size = staged.size;
+    if !piece.last {
+        let path = staged.part.path.to_string_lossy().into_owned();
+        lock().insert(piece.id.clone(), staged);
+        return Ok(WriteFileResult { path, size });
+    }
+    let StagedFile { file, mut part, .. } = staged;
+    file.sync_all().map_err(failed)?;
+    drop(file); // closed before the rename, which Windows requires
+    let (destination, mut reserved) = destination_in(folder, file_name, keep_existing)?;
+    fs::rename(&part.path, &destination).map_err(failed)?;
+    part.done = true;
+    if let Some(reserved) = reserved.as_mut() {
+        reserved.done = true;
+    }
+    Ok(WriteFileResult {
+        path: destination.to_string_lossy().into_owned(),
+        size,
+    })
+}
+
+/// The `x-piece-*` headers of a file sent in pieces; none for a file sent whole.
+fn piece_of(headers: &HeaderMap) -> Result<Option<Piece>, String> {
+    if !headers.contains_key("x-piece-id") {
+        return Ok(None);
+    }
+    Ok(Some(Piece {
+        id: decoded_header(headers, "x-piece-id")?,
+        offset: decoded_header(headers, "x-piece-offset")?
+            .parse()
+            .map_err(|_| "The x-piece-offset header is not a number.".to_string())?,
+        last: headers.contains_key("x-piece-last"),
+    }))
 }
 
 /// A header the frontend percent-encoded with `encodeURIComponent`, decoded.
@@ -1310,6 +1413,10 @@ fn write_file_to_folder_core(
 /// JSON on the main thread. An `x-subfolder` header writes into that folder
 /// inside the picked one instead, made if needed, and an `x-keep-existing` header
 /// writes beside a file of the same name, as `name (1)`, rather than replacing it.
+///
+/// The webview takes many times the size of a body in memory to send it, so a large file
+/// comes in pieces, one call each: `x-piece-id` names the file, `x-piece-offset` is where
+/// the piece starts, and `x-piece-last` marks the end. See [`write_piece_in_dir`].
 #[cfg(desktop)]
 #[tauri::command]
 pub(crate) async fn write_file_to_folder(
@@ -1324,6 +1431,8 @@ pub(crate) async fn write_file_to_folder(
         .then(|| decoded_header(request.headers(), "x-subfolder"))
         .transpose()?;
     let keep_existing = request.headers().contains_key("x-keep-existing");
+    let piece = piece_of(request.headers())?;
+    let pieces = downloads.pieces.clone();
     let data = body_bytes(request.body())?;
     let folder = {
         let folders = downloads
@@ -1340,7 +1449,12 @@ pub(crate) async fn write_file_to_folder(
             Some(name) => subfolder_in(&folder, &name)?,
             None => folder,
         };
-        write_file_to_folder_in_dir(&target, &file_name, &data, keep_existing)
+        match piece {
+            Some(piece) => {
+                write_piece_in_dir(&target, &file_name, &data, keep_existing, &piece, &pieces)
+            }
+            None => write_file_to_folder_in_dir(&target, &file_name, &data, keep_existing),
+        }
     })
     .await
     .map_err(|error| format!("Write task failed: {error}"))?
@@ -1436,6 +1550,72 @@ mod tests {
         assert_eq!(body_bytes(&list).unwrap(), vec![1, 255]);
         assert!(body_bytes(&InvokeBody::Json(serde_json::json!([256]))).is_err());
         assert!(body_bytes(&InvokeBody::Json(serde_json::json!({"a": 1}))).is_err());
+    }
+
+    #[test]
+    fn a_file_in_pieces_appears_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("geolibre-pieces-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pieces = Mutex::new(HashMap::new());
+        let send = |id: &str, offset: u64, data: &[u8], last: bool, keep: bool| {
+            let id = id.to_string();
+            write_piece_in_dir(
+                &dir,
+                "a.tif",
+                data,
+                keep,
+                &Piece { id, offset, last },
+                &pieces,
+            )
+        };
+        let names = || {
+            let mut names: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Two files at once, and the name is taken only at the end.
+        send("one", 0, b"abc", false, true).unwrap();
+        send("two", 0, b"12", false, true).unwrap();
+        assert!(names().iter().all(|name| name.ends_with(".part")));
+        assert_eq!(send("one", 3, b"de", true, true).unwrap().size, 5);
+        assert_eq!(send("two", 2, b"3", true, true).unwrap().size, 3);
+        assert_eq!(names(), ["a (1).tif", "a.tif"]);
+        assert_eq!(fs::read(dir.join("a.tif")).unwrap(), b"abcde");
+        assert_eq!(fs::read(dir.join("a (1).tif")).unwrap(), b"123");
+
+        // Without `keep_existing` it replaces the file.
+        send("three", 0, b"new", false, false).unwrap();
+        send("three", 3, b"er", true, false).unwrap();
+        assert_eq!(fs::read(dir.join("a.tif")).unwrap(), b"newer");
+
+        // A gap ends the file and leaves nothing behind.
+        send("four", 0, b"abc", false, true).unwrap();
+        assert!(send("four", 4, b"e", true, true).is_err());
+        assert!(send("four", 3, b"d", true, true).is_err());
+        assert_eq!(names(), ["a (1).tif", "a.tif"]);
+        assert!(pieces.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn piece_headers_are_read_only_when_sent() {
+        let mut headers = HeaderMap::new();
+        assert!(piece_of(&headers).unwrap().is_none());
+        headers.insert("x-piece-id", HeaderValue::from_static("abc"));
+        assert!(piece_of(&headers).is_err());
+        headers.insert("x-piece-offset", HeaderValue::from_static("16"));
+        let piece = piece_of(&headers).unwrap().unwrap();
+        assert_eq!(
+            (piece.id.as_str(), piece.offset, piece.last),
+            ("abc", 16, false)
+        );
+        headers.insert("x-piece-last", HeaderValue::from_static("1"));
+        assert!(piece_of(&headers).unwrap().unwrap().last);
     }
 
     #[test]
@@ -1676,7 +1856,11 @@ mod tests {
         assert!(second.path.ends_with("tile (1).laz"));
         assert_eq!(fs::read(dir.join("tile.laz")).unwrap(), b"first");
         assert_eq!(fs::read(dir.join("tile (1).laz")).unwrap(), b"second");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no temporary file is left");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            2,
+            "no temporary file is left"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
